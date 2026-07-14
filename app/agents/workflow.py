@@ -13,6 +13,7 @@ Compared to the previous design, three things change the reliability story:
 
 from __future__ import annotations
 
+import json
 from typing import Annotated, Any, Literal, TypedDict
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
@@ -147,7 +148,7 @@ async def field_edit_node(state: GitOpsState) -> dict[str, object]:
         raise ValueError("Planner set next_action to plan_edit without an edit_plan payload")
     plan = decision.edit_plan
 
-    result = apply_content_edit.invoke(
+    raw_result = apply_content_edit.invoke(
         {
             "target_field": plan.target_field,
             "new_value": plan.new_value,
@@ -155,10 +156,11 @@ async def field_edit_node(state: GitOpsState) -> dict[str, object]:
             "commit_message": plan.commit_message,
         }
     )
-    if result.startswith("Error"):
+    result: dict[str, str] = json.loads(raw_result)
+    if result["status"] != "ok":
         return {
             "next_action": "answer",
-            "messages": [AIMessage(content=result)],
+            "messages": [AIMessage(content=result["message"])],
         }
 
     settings = get_settings()
@@ -169,6 +171,7 @@ async def field_edit_node(state: GitOpsState) -> dict[str, object]:
             settings.vercel_project_id,
             settings.vercel_team_id,
             settings.vercel_api_token,
+            commit_sha=result["commit_sha"],
         )
         if deployment is not None:
             preview_url = deployment.url
@@ -176,7 +179,7 @@ async def field_edit_node(state: GitOpsState) -> dict[str, object]:
     return {
         "next_action": "await_approval",
         "preview_url": preview_url,
-        "messages": [AIMessage(content=f"{result}\nPreview: {preview_url}")],
+        "messages": [AIMessage(content=f"{result['message']}\nPreview: {preview_url}")],
     }
 
 

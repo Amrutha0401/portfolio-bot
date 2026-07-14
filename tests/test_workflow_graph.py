@@ -6,6 +6,7 @@ human-in-the-loop flow: approve (-> deployer) and reject (-> cancelled, no PR).
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -71,8 +72,12 @@ async def test_edit_plan_pauses_for_approval(
     monkeypatch: pytest.MonkeyPatch, thread_config: RunnableConfig
 ) -> None:
     fake_apply_edit = MagicMock()
-    fake_apply_edit.invoke.return_value = (
-        "Updated 'education.entries[0].cgpa' on branch 'update-cgpa'"
+    fake_apply_edit.invoke.return_value = json.dumps(
+        {
+            "status": "ok",
+            "message": "Updated 'education.entries[0].cgpa' on branch 'update-cgpa'",
+            "commit_sha": "abc1234",
+        }
     )
     monkeypatch.setattr(workflow, "apply_content_edit", fake_apply_edit)
 
@@ -97,7 +102,17 @@ async def test_approval_deploys_via_pr_create_and_merge(
     monkeypatch.setattr(
         workflow,
         "apply_content_edit",
-        MagicMock(invoke=MagicMock(return_value="Updated field on branch 'update-cgpa'")),
+        MagicMock(
+            invoke=MagicMock(
+                return_value=json.dumps(
+                    {
+                        "status": "ok",
+                        "message": "Updated field on branch 'update-cgpa'",
+                        "commit_sha": "abc1234",
+                    }
+                )
+            )
+        ),
     )
     fake_create_pr = MagicMock(invoke=MagicMock(return_value="PR #1 created"))
     fake_merge_pr = MagicMock(invoke=MagicMock(return_value="Merged PR #1"))
@@ -122,7 +137,17 @@ async def test_rejection_cancels_without_deploying(
     monkeypatch.setattr(
         workflow,
         "apply_content_edit",
-        MagicMock(invoke=MagicMock(return_value="Updated field on branch 'update-cgpa'")),
+        MagicMock(
+            invoke=MagicMock(
+                return_value=json.dumps(
+                    {
+                        "status": "ok",
+                        "message": "Updated field on branch 'update-cgpa'",
+                        "commit_sha": "abc1234",
+                    }
+                )
+            )
+        ),
     )
     fake_create_pr = MagicMock()
     fake_merge_pr = MagicMock()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 
 from github import Github, GithubException
 from github.Commit import Commit
@@ -52,11 +53,18 @@ def _read_file(repo: Repository, file_path: str, ref: str) -> str:
 @_github_retry
 def _commit_file_to_branch(
     file_path: str, new_content: str, commit_message: str, branch_name: str
-) -> None:
+) -> str:
     """Commit `new_content` for `file_path` to a fresh branch cut from the latest main.
 
     Recreates `branch_name` from the current tip of main every time, so stale
     branch state can never cause a commit to land against outdated content.
+
+    Returns:
+        The SHA of the new commit. Branch names get reused across edits (e.g.
+        every CGPA update recreates "update-cgpa"), so a Vercel preview lookup
+        that only matches on branch name can return an older, already-built
+        deployment from a previous edit to the same branch. Matching on this
+        exact commit SHA instead is what actually guarantees the fresh preview.
     """
     repo = _get_repo()
     main_sha = repo.get_branch("main").commit.sha
@@ -68,11 +76,15 @@ def _commit_file_to_branch(
 
     try:
         existing = _as_single_file(repo.get_contents(file_path, ref=branch_name), file_path)
-        repo.update_file(file_path, commit_message, new_content, existing.sha, branch=branch_name)
+        result = repo.update_file(
+            file_path, commit_message, new_content, existing.sha, branch=branch_name
+        )
     except GithubException:
-        repo.create_file(file_path, commit_message, new_content, branch=branch_name)
+        result = repo.create_file(file_path, commit_message, new_content, branch=branch_name)
 
-    logger.info("Committed change", file_path=file_path, branch=branch_name)
+    commit_sha: str = result["commit"].sha
+    logger.info("Committed change", file_path=file_path, branch=branch_name, commit_sha=commit_sha)
+    return commit_sha
 
 
 @tool
@@ -109,20 +121,34 @@ def apply_content_edit(
         new_value: The new value, as a string.
         branch_name: Branch to commit the change to.
         commit_message: Commit message for the change.
+
+    Returns:
+        JSON: `{"status": "ok", "message": ..., "commit_sha": ...}` on success,
+        or `{"status": "error", "message": ...}` on failure. `commit_sha` lets
+        the caller look up the exact Vercel deployment for this edit, rather
+        than an older deployment that happens to share the same branch name.
     """
     try:
         repo = _get_repo()
         manifest = load_manifest(_read_file(repo, _MANIFEST_PATH, ref="main"))
         content_json = _read_file(repo, _CONTENT_PATH, ref="main")
         updated_json = apply_edit(content_json, manifest, target_field, new_value)
-        _commit_file_to_branch(_CONTENT_PATH, updated_json, commit_message, branch_name)
-        return f"Updated '{target_field}' on branch '{branch_name}'"
+        commit_sha = _commit_file_to_branch(
+            _CONTENT_PATH, updated_json, commit_message, branch_name
+        )
+        return json.dumps(
+            {
+                "status": "ok",
+                "message": f"Updated '{target_field}' on branch '{branch_name}'",
+                "commit_sha": commit_sha,
+            }
+        )
     except ValueError as exc:
         logger.warning("Rejected invalid content edit", target_field=target_field, error=str(exc))
-        return f"Error: {exc}"
+        return json.dumps({"status": "error", "message": str(exc)})
     except GithubException as exc:
         logger.error("Failed to apply content edit", target_field=target_field, error=str(exc))
-        return f"Error applying edit: {exc}"
+        return json.dumps({"status": "error", "message": f"Error applying edit: {exc}"})
 
 
 @tool
