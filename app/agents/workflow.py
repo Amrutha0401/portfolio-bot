@@ -13,7 +13,7 @@ Compared to the previous design, three things change the reliability story:
 
 from __future__ import annotations
 
-from typing import Annotated, Literal, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_nvidia_ai_endpoints import ChatNVIDIA
@@ -22,6 +22,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import interrupt
 from loguru import logger
+from tenacity import retry, stop_after_attempt, wait_exponential
 
 from app.agents.tools import (
     apply_content_edit,
@@ -55,7 +56,25 @@ class GitOpsState(TypedDict, total=False):
 def _get_llm() -> ChatNVIDIA:
     """Build the planner LLM, bound to structured output."""
     settings = get_settings()
-    return ChatNVIDIA(model=settings.nvidia_model, api_key=settings.nvidia_api_key, temperature=0)
+    return ChatNVIDIA(
+        model=settings.nvidia_model,
+        api_key=settings.nvidia_api_key,
+        temperature=0,
+        timeout=60,
+    )
+
+
+@retry(reraise=True, stop=stop_after_attempt(2), wait=wait_exponential(multiplier=1, min=1, max=5))
+def _invoke_planner_llm(prompt: str, messages: list[BaseMessage]) -> Any:  # noqa: ANN401
+    """Call the planner LLM with structured output, retrying once on a transient failure.
+
+    Returns `Any`: `with_structured_output` can hand back the bound Pydantic
+    model, a plain dict, or another `BaseModel` depending on how the
+    underlying provider's tool-calling response parses - the `isinstance`
+    check in `planner_node` is what actually narrows this to `AgentDecision`.
+    """
+    llm = _get_llm().with_structured_output(AgentDecision)
+    return llm.invoke([SystemMessage(content=prompt), *messages])
 
 
 def planner_node(state: GitOpsState) -> dict[str, object]:
@@ -70,8 +89,13 @@ def planner_node(state: GitOpsState) -> dict[str, object]:
         file_content=(state.get("file_content") or "(not fetched yet)")[:4000],
     )
 
-    llm = _get_llm().with_structured_output(AgentDecision)
-    decision = llm.invoke([SystemMessage(content=prompt), *state["messages"]])
+    try:
+        decision = _invoke_planner_llm(prompt, state["messages"])
+    except Exception as exc:
+        logger.error("Planner LLM call failed", error=str(exc))
+        return {
+            "messages": [AIMessage(content=f"The planning model is unavailable right now: {exc}")]
+        }
     if not isinstance(decision, AgentDecision):
         logger.error("Planner returned a non-conforming decision", decision=decision)
         return {
@@ -79,17 +103,27 @@ def planner_node(state: GitOpsState) -> dict[str, object]:
         }
 
     logger.info("Planner decision", next_action=decision.next_action)
-    return {
+    update: dict[str, object] = {
         "next_action": decision.next_action,
         "decision": decision,
         "manifest_text": manifest_text,
     }
+    if decision.next_action == "answer":
+        update["messages"] = [AIMessage(content=decision.direct_answer or "(no answer provided)")]
+    return update
 
 
 def repo_query_node(state: GitOpsState) -> dict[str, object]:
     """Execute a 'list' or 'read' repo query the planner requested for extra context."""
     decision = state["decision"]
-    assert decision is not None and decision.repo_query is not None
+    if decision is None or decision.repo_query is None:
+        logger.error("Planner set next_action to list/read without a repo_query payload")
+        return {
+            "next_action": "answer",
+            "messages": [
+                AIMessage(content="I couldn't figure out what to look up, please rephrase.")
+            ],
+        }
 
     query = decision.repo_query
     if query.action == "list":
@@ -101,9 +135,16 @@ def repo_query_node(state: GitOpsState) -> dict[str, object]:
 
 
 async def field_edit_node(state: GitOpsState) -> dict[str, object]:
-    """Apply the planner's edit plan and prepare a preview for human approval."""
+    """Apply the planner's edit plan and prepare a preview for human approval.
+
+    Raises:
+        ValueError: If the planner set next_action='plan_edit' without an edit_plan
+            payload - routing this through to approval_node would prompt the human
+            to approve a nonexistent change, so this must surface as a hard error.
+    """
     decision = state["decision"]
-    assert decision is not None and decision.edit_plan is not None
+    if decision is None or decision.edit_plan is None:
+        raise ValueError("Planner set next_action to plan_edit without an edit_plan payload")
     plan = decision.edit_plan
 
     result = apply_content_edit.invoke(
@@ -152,13 +193,27 @@ def approval_node(state: GitOpsState) -> dict[str, object]:
         }
     )
     approved = str(resume_value).strip().lower() in {"yes", "true", "approve"}
-    return {"next_action": "deploy" if approved else "cancel"}
+    if approved:
+        return {"next_action": "deploy"}
+    return {
+        "next_action": "cancel",
+        "messages": [
+            AIMessage(content="Change rejected - no PR was opened, nothing was deployed.")
+        ],
+    }
 
 
 def deployer_node(state: GitOpsState) -> dict[str, object]:
-    """Open and merge the pull request for the approved change."""
+    """Open and merge the pull request for the approved change.
+
+    Raises:
+        ValueError: If reached without a prior edit_plan in state - this should be
+            structurally impossible given the graph's edges, but fail loudly rather
+            than merging an undefined change if it ever happens.
+    """
     decision = state["decision"]
-    assert decision is not None and decision.edit_plan is not None
+    if decision is None or decision.edit_plan is None:
+        raise ValueError("Reached deployer_node without an edit_plan in state")
     plan = decision.edit_plan
 
     pr_result = create_pull_request.invoke(

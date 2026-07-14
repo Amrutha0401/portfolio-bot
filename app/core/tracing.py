@@ -35,7 +35,7 @@ def build_langfuse_callbacks() -> list[BaseCallbackHandler]:
 
     os.environ.setdefault("LANGFUSE_PUBLIC_KEY", settings.langfuse_public_key)
     os.environ.setdefault("LANGFUSE_SECRET_KEY", settings.langfuse_secret_key)
-    os.environ.setdefault("LANGFUSE_BASE_URL", settings.langfuse_host)
+    os.environ.setdefault("LANGFUSE_BASE_URL", settings.langfuse_base_url)
 
     from langfuse import get_client
     from langfuse.langchain import CallbackHandler

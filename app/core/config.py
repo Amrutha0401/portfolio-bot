@@ -38,7 +38,7 @@ class Settings(BaseSettings):
 
     api_title: str = "Portfolio Admin Agent"
     repo_name: str = "Amrutha0401/portfolio"
-    nvidia_model: str = "qwen/qwen3-coder-480b-a35b-instruct"
+    nvidia_model: str = "nvidia/nemotron-3-nano-30b-a3b"
     azure_key_vault_url: str = ""
 
     vercel_project_id: str = ""
@@ -46,7 +46,7 @@ class Settings(BaseSettings):
 
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""
-    langfuse_host: str = "https://cloud.langfuse.com"
+    langfuse_base_url: str = "https://cloud.langfuse.com"
 
     github_token: str = ""
     nvidia_api_key: str = ""
