@@ -1,222 +1,206 @@
-import json
-import operator
-import re
-from typing import Annotated, TypedDict, List, Optional
+"""LangGraph agent: planner -> repo_query / field_edit -> approval (interrupt) -> deployer.
 
-from langchain_groq import ChatGroq
-from langchain_core.messages import SystemMessage, HumanMessage, BaseMessage, AIMessage
-from langgraph.graph import StateGraph, START, END
-from langgraph.checkpoint.memory import MemorySaver
+Compared to the previous design, three things change the reliability story:
 
-from app.core.config import settings
-from app.agents.tools import (
-    read_file_content,
-    list_repository_files,
-    replace_code_in_branch,
-    create_pull_request,
-    merge_pull_request,
-)
-
-
-# ============================ STATE ===============================
-class GitOpsState(TypedDict):
-    messages: Annotated[List[BaseMessage], operator.add]
-    next_action: Optional[str]
-    target_file: Optional[str]
-    find_text: Optional[str]
-    replace_text: Optional[str]
-    branch_name: Optional[str]
-    commit_message: Optional[str]
-    repo_structure: Optional[str]
-    file_content: Optional[str]
-    preview_url: Optional[str]
-    retry_count: Annotated[int, operator.add]
-
-
-# ============================ MODEL ===============================
-llm = ChatGroq(
-    model="llama-3.1-8b-instant",
-    api_key=settings.GROQ_API_KEY,
-    temperature=0
-)
-
-
-# ============================ PROMPT ==============================
-PLANNER_SYS = """
-You are a GitOps Planner. Respond ONLY with valid JSON.
-
-RULES:
-- Never modify labels, only modify their values.
-- Always read file before planning an edit.
-- Ensure JSON is valid.
-- Always include next_action.
-
-FORMATS:
-
-To list:
-{"next_action": "list", "target_file": "src/app"}
-
-To read:
-{"next_action": "read", "target_file": "src/app/page.tsx"}
-
-To edit:
-{
- "next_action": "edit",
- "target_file": "src/app/page.tsx",
- "branch_name": "update-cgpa",
- "commit_message": "Update CGPA",
- "find_text": "CGPA: 8.71",
- "replace_text": "CGPA: 9.0"
-}
+1. The planner's output is bound to `AgentDecision` via `with_structured_output`,
+   so a malformed or wrongly-typed value can never silently reach a file write
+   (see app.models.plans).
+2. Edits are field-path edits against a JSON content manifest
+   (app.agents.content_editor), not free-text find/replace against JSX.
+3. Human approval uses LangGraph's native `interrupt()` / `Command(resume=...)`
+   instead of ending the graph and replaying a fresh message.
 """
 
+from __future__ import annotations
 
-def extract_json(raw: str):
-    raw = raw.strip()
-    raw = re.sub(r"```json|```", "", raw).strip()
+from typing import Annotated, Literal, TypedDict
 
-    try:
-        return json.loads(raw)
-    except:
-        match = re.search(r"\{.*\}", raw, re.DOTALL)
-        if match:
-            return json.loads(match.group(0))
-    raise ValueError("Invalid JSON from LLM")
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_nvidia_ai_endpoints import ChatNVIDIA
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.types import interrupt
+from loguru import logger
+
+from app.agents.tools import (
+    apply_content_edit,
+    create_pull_request,
+    list_repository_files,
+    merge_pull_request,
+    read_file_content,
+)
+from app.core.config import get_settings
+from app.core.prompts import load_prompt
+from app.core.vercel import find_deployment_for_branch
+from app.models.plans import AgentDecision
+
+_MANIFEST_PATH = "src/content/content-manifest.json"
 
 
-# ============================ PLANNER =============================
-def planner_node(state: GitOpsState):
-    msgs = state["messages"]
-    last = msgs[-1] if msgs else None
+class GitOpsState(TypedDict, total=False):
+    """Graph state threaded through every node."""
 
-    # Handle YES/NO
-    if isinstance(last, HumanMessage):
-        low = last.content.strip().lower()
-        if low.startswith("yes"):
-            return {"next_action": "deploy"}
-        if low.startswith("no"):
-            return {"next_action": "retry"}
+    messages: Annotated[list[BaseMessage], add_messages]
+    next_action: (
+        Literal["list", "read", "plan_edit", "answer", "await_approval", "deploy", "cancel"] | None
+    )
+    decision: AgentDecision | None
+    manifest_text: str | None
+    repo_structure: str | None
+    file_content: str | None
+    preview_url: str | None
 
-    repo_structure = state.get("repo_structure", "")
-    file_content = state.get("file_content", "")
 
-    prompt = PLANNER_SYS.replace("{repo_structure}", repo_structure) \
-                        .replace("{file_content}", file_content[:2000])
+def _get_llm() -> ChatNVIDIA:
+    """Build the planner LLM, bound to structured output."""
+    settings = get_settings()
+    return ChatNVIDIA(model=settings.nvidia_model, api_key=settings.nvidia_api_key, temperature=0)
 
-    response = llm.invoke([SystemMessage(content=prompt)] + msgs)
 
-    try:
-        plan = extract_json(response.content)
-    except:
+def planner_node(state: GitOpsState) -> dict[str, object]:
+    """Decide the next action: browse the repo, plan an edit, or answer directly."""
+    manifest_text = state.get("manifest_text") or read_file_content.invoke(
+        {"file_path": _MANIFEST_PATH}
+    )
+
+    prompt = load_prompt("planner_system").format(
+        manifest_fields=manifest_text,
+        repo_structure=state.get("repo_structure") or "(not fetched yet)",
+        file_content=(state.get("file_content") or "(not fetched yet)")[:4000],
+    )
+
+    llm = _get_llm().with_structured_output(AgentDecision)
+    decision = llm.invoke([SystemMessage(content=prompt), *state["messages"]])
+    if not isinstance(decision, AgentDecision):
+        logger.error("Planner returned a non-conforming decision", decision=decision)
         return {
-            "next_action": "retry",
-            "messages": [HumanMessage(content="Invalid JSON. Try again.")]
+            "messages": [AIMessage(content="I couldn't produce a valid plan, please rephrase.")]
         }
 
-    return plan
+    logger.info("Planner decision", next_action=decision.next_action)
+    return {
+        "next_action": decision.next_action,
+        "decision": decision,
+        "manifest_text": manifest_text,
+    }
 
 
-# ============================ EXECUTOR ============================
-def executor_node(state: GitOpsState):
-    action = state.get("next_action")
+def repo_query_node(state: GitOpsState) -> dict[str, object]:
+    """Execute a 'list' or 'read' repo query the planner requested for extra context."""
+    decision = state["decision"]
+    assert decision is not None and decision.repo_query is not None
 
-    if action == "list":
-        out = list_repository_files.invoke(state["target_file"])
+    query = decision.repo_query
+    if query.action == "list":
+        result = list_repository_files.invoke({"directory": query.target_path})
+        return {"repo_structure": result, "messages": [HumanMessage(content="Listed files.")]}
+
+    result = read_file_content.invoke({"file_path": query.target_path})
+    return {"file_content": result, "messages": [HumanMessage(content="Read file.")]}
+
+
+async def field_edit_node(state: GitOpsState) -> dict[str, object]:
+    """Apply the planner's edit plan and prepare a preview for human approval."""
+    decision = state["decision"]
+    assert decision is not None and decision.edit_plan is not None
+    plan = decision.edit_plan
+
+    result = apply_content_edit.invoke(
+        {
+            "target_field": plan.target_field,
+            "new_value": plan.new_value,
+            "branch_name": plan.branch_name,
+            "commit_message": plan.commit_message,
+        }
+    )
+    if result.startswith("Error"):
         return {
-            "repo_structure": out,
-            "messages": [HumanMessage(content="Listed files.")]
+            "next_action": "answer",
+            "messages": [AIMessage(content=result)],
         }
 
-    if action == "read":
-        out = read_file_content.invoke(state["target_file"])
-        return {
-            "file_content": out,
-            "messages": [HumanMessage(content="Read file.")]
+    settings = get_settings()
+    preview_url = f"pending build for branch '{plan.branch_name}' (checking Vercel...)"
+    if settings.vercel_api_token and settings.vercel_project_id:
+        deployment = await find_deployment_for_branch(
+            plan.branch_name,
+            settings.vercel_project_id,
+            settings.vercel_team_id,
+            settings.vercel_api_token,
+        )
+        if deployment is not None:
+            preview_url = deployment.url
+
+    return {
+        "next_action": "await_approval",
+        "preview_url": preview_url,
+        "messages": [AIMessage(content=f"{result}\nPreview: {preview_url}")],
+    }
+
+
+def approval_node(state: GitOpsState) -> dict[str, object]:
+    """Pause for human approval via LangGraph's native interrupt, then route on the resume value."""
+    pending_decision = state.get("decision")
+    edit_plan = pending_decision.edit_plan if pending_decision is not None else None
+
+    resume_value = interrupt(
+        {
+            "question": "Approve this change?",
+            "preview_url": state.get("preview_url"),
+            "edit_plan": edit_plan.model_dump() if edit_plan is not None else None,
         }
-
-    if action == "edit":
-        branch = state["branch_name"]
-        file_path = state["target_file"]
-
-        res = replace_code_in_branch.invoke({
-            "file_path": file_path,
-            "find_text": state["find_text"],
-            "replace_with": state["replace_text"],
-            "branch_name": branch,
-            "commit_message": state["commit_message"]
-        })
-
-        project = "amrutha-p"
-        preview = f"https://{project}-git-{branch}-amrutha0401s-projects.vercel.app"
-
-        return {
-            "next_action": "await_approval",
-            "preview_url": preview,
-            "messages": [
-                AIMessage(content=f"Preview ready: {preview}")
-            ]
-        }
-
-    if action == "deploy":
-        return None  # go to deployer
-
-    return {"messages": [AIMessage(content="Unknown action")]}
+    )
+    approved = str(resume_value).strip().lower() in {"yes", "true", "approve"}
+    return {"next_action": "deploy" if approved else "cancel"}
 
 
-# ============================ DEPLOYER =============================
-def deployer_node(state: GitOpsState):
-    branch = state["branch_name"]
-    title = state.get("commit_message", "Automated Update")
+def deployer_node(state: GitOpsState) -> dict[str, object]:
+    """Open and merge the pull request for the approved change."""
+    decision = state["decision"]
+    assert decision is not None and decision.edit_plan is not None
+    plan = decision.edit_plan
 
-    pr = create_pull_request.invoke({
-        "branch_name": branch,
-        "title": title,
-        "body": "Automated update."
-    })
-
-    merge = merge_pull_request.invoke({"branch_name": branch})
-
-    return {"messages": [
-        AIMessage(content=f"Deployment complete:\nPR: {pr}\nMERGE: {merge}")
-    ]}
+    pr_result = create_pull_request.invoke(
+        {"branch_name": plan.branch_name, "title": plan.commit_message, "body": plan.reasoning}
+    )
+    merge_result = merge_pull_request.invoke({"branch_name": plan.branch_name})
+    return {"messages": [AIMessage(content=f"Deployed.\n{pr_result}\n{merge_result}")]}
 
 
-# ============================ ROUTING =============================
-def route_planner(state):
-    nxt = state.get("next_action")
-    if nxt == "retry":
-        return "planner"
-    if nxt == "deploy":
-        return "deployer"
-    if nxt in ["list", "read", "edit"]:
-        return "executor"
-    return "executor"
+def route_planner(state: GitOpsState) -> str:
+    """Route after the planner: browse, edit, or answer directly."""
+    next_action = state.get("next_action")
+    if next_action in ("list", "read"):
+        return "repo_query"
+    if next_action == "plan_edit":
+        return "field_edit"
+    return END
 
 
-def route_executor(state):
-    nxt = state.get("next_action")
-    if nxt == "await_approval":
-        return END
-    if nxt == "deploy":
-        return "deployer"
-    return "planner"
+def route_after_approval(state: GitOpsState) -> str:
+    """Route after a human approval decision: deploy or stop."""
+    return "deployer" if state.get("next_action") == "deploy" else END
 
 
-# ============================ GRAPH =============================
-workflow = StateGraph(GitOpsState)
+graph_builder = StateGraph(GitOpsState)
+graph_builder.add_node("planner", planner_node)
+graph_builder.add_node("repo_query", repo_query_node)
+graph_builder.add_node("field_edit", field_edit_node)
+graph_builder.add_node("approval", approval_node)
+graph_builder.add_node("deployer", deployer_node)
 
-workflow.add_node("planner", planner_node)
-workflow.add_node("executor", executor_node)
-workflow.add_node("deployer", deployer_node)
+graph_builder.add_edge(START, "planner")
+graph_builder.add_conditional_edges(
+    "planner", route_planner, {"repo_query": "repo_query", "field_edit": "field_edit", END: END}
+)
+graph_builder.add_edge("repo_query", "planner")
+graph_builder.add_edge("field_edit", "approval")
+graph_builder.add_conditional_edges(
+    "approval", route_after_approval, {"deployer": "deployer", END: END}
+)
+graph_builder.add_edge("deployer", END)
 
-workflow.add_edge(START, "planner")
-workflow.add_conditional_edges("planner", route_planner,
-                               {"planner": "planner", "executor": "executor",
-                                "deployer": "deployer", END: END})
-workflow.add_conditional_edges("executor", route_executor,
-                               {"planner": "planner", "deployer": "deployer",
-                                END: END})
-workflow.add_edge("deployer", END)
+graph = graph_builder.compile(checkpointer=InMemorySaver())
 
-graph = workflow.compile(checkpointer=MemorySaver())
-
+__all__ = ["GitOpsState", "graph"]

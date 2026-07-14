@@ -1,226 +1,196 @@
-from langchain_core.tools import tool
+"""GitHub-backed tools the LangGraph agent invokes to inspect and edit the portfolio repo."""
+
+from __future__ import annotations
+
+import contextlib
+
 from github import Github, GithubException
-from app.core.config import settings
-import base64
-import re
+from github.Commit import Commit
+from github.ContentFile import ContentFile
+from github.Repository import Repository
+from langchain_core.tools import tool
+from loguru import logger
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+
+from app.agents.content_editor import apply_edit, load_manifest
+from app.core.config import get_settings
+
+_CONTENT_PATH = "src/content/site-content.json"
+_MANIFEST_PATH = "src/content/content-manifest.json"
+
+_github_retry = retry(
+    reraise=True,
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=1, min=1, max=8),
+    retry=retry_if_exception_type(GithubException),
+)
 
 
-# ============================================================
-# HELPER: Always fetch a fresh repo (avoids stale SHAs)
-# ============================================================
-def _get_repo():
-    g = Github(settings.GITHUB_TOKEN)
-    return g.get_repo(settings.REPO_NAME)
+def _get_repo() -> Repository:
+    """Return a freshly authenticated handle to the configured portfolio repo."""
+    settings = get_settings()
+    client = Github(settings.github_token, timeout=15)
+    return client.get_repo(settings.repo_name)
 
 
-# ============================================================
-# HELPER: Commit text/binary file to a branch (FULLY FIXED)
-# ============================================================
-def _commit_file_to_branch(file_path: str, new_content, commit_message: str, branch_name: str):
+def _as_single_file(contents: ContentFile | list[ContentFile], file_path: str) -> ContentFile:
+    """Narrow PyGithub's `ContentFile | list[ContentFile]` to a single file, or raise."""
+    if isinstance(contents, list):
+        raise GithubException(
+            status=404, data={"message": f"'{file_path}' is a directory"}, headers=None
+        )
+    return contents
+
+
+@_github_retry
+def _read_file(repo: Repository, file_path: str, ref: str) -> str:
+    """Read and decode a file's contents at a given ref."""
+    contents = _as_single_file(repo.get_contents(file_path, ref=ref), file_path)
+    return contents.decoded_content.decode("utf-8")
+
+
+@_github_retry
+def _commit_file_to_branch(
+    file_path: str, new_content: str, commit_message: str, branch_name: str
+) -> None:
+    """Commit `new_content` for `file_path` to a fresh branch cut from the latest main.
+
+    Recreates `branch_name` from the current tip of main every time, so stale
+    branch state can never cause a commit to land against outdated content.
     """
-    Creates a fresh branch from the latest main commit, deletes old copies,
-    safely commits changes, and returns a correct Vercel preview URL.
-    """
+    repo = _get_repo()
+    main_sha = repo.get_branch("main").commit.sha
 
-    # ALWAYS re-fetch repo (no stale SHA)
-    repo = Github(settings.GITHUB_TOKEN).get_repo(settings.REPO_NAME)
+    with contextlib.suppress(GithubException):
+        repo.get_git_ref(f"heads/{branch_name}").delete()
 
-    # ALWAYS get latest main SHA freshly
-    try:
-        main_branch = repo.get_branch("main")
-        main_sha = main_branch.commit.sha
-    except Exception as e:
-        return f"❌ Unable to fetch main branch: {e}"
-
-    # Delete branch if it already exists (prevents outdated content)
-    try:
-        existing_branch = repo.get_branch(branch_name)
-        ref = repo.get_git_ref(f"heads/{branch_name}")
-        ref.delete()
-    except GithubException:
-        # Branch does not exist → good
-        pass
-
-    # Create fresh branch from latest MAIN
     repo.create_git_ref(ref=f"refs/heads/{branch_name}", sha=main_sha)
 
-    # Attempt reading file from freshly created branch
     try:
-        existing_file = repo.get_contents(file_path, ref=branch_name)
-        sha = existing_file.sha
-        is_new_file = False
+        existing = _as_single_file(repo.get_contents(file_path, ref=branch_name), file_path)
+        repo.update_file(file_path, commit_message, new_content, existing.sha, branch=branch_name)
     except GithubException:
-        # Not in branch → check main
-        try:
-            existing_file = repo.get_contents(file_path, ref="main")
-            sha = None
-            is_new_file = True
-        except GithubException:
-            sha = None
-            is_new_file = True
+        repo.create_file(file_path, commit_message, new_content, branch=branch_name)
 
-    # Prepare content
-    if isinstance(new_content, bytes):
-        content_to_write = new_content.decode("utf-8")
-    else:
-        content_to_write = new_content
-
-    # Create or update file
-    try:
-        if is_new_file:
-            repo.create_file(
-                path=file_path,
-                message=commit_message,
-                content=content_to_write,
-                branch=branch_name
-            )
-            action = "created"
-        else:
-            repo.update_file(
-                path=file_path,
-                message=commit_message,
-                content=content_to_write,
-                sha=sha,
-                branch=branch_name
-            )
-            action = "updated"
-    except Exception as e:
-        return f"❌ File commit failed: {e}"
-
-    # CORRECT vercel project name
-    project_name = "amrutha-p"  # your actual project
-
-    preview_url = (
-        f"https://{project_name}-git-{branch_name.replace('/', '-')}"
-        f"-amrutha0401s-projects.vercel.app"
-    )
-
-    return (
-        f"✔ File {action}: {file_path}\n"
-        f"🌿 Branch: {branch_name}\n"
-        f"🔗 Preview: {preview_url}"
-    )
-
-
-# ============================================================
-# TOOLS
-# ============================================================
-
-@tool
-def read_file_content(file_path: str) -> str:
-    """Read file contents from GitHub main branch."""
-    try:
-        repo = _get_repo()
-        contents = repo.get_contents(file_path, ref="main")
-        return contents.decoded_content.decode()
-    except Exception as e:
-        return f"❌ Error reading file '{file_path}': {e}"
+    logger.info("Committed change", file_path=file_path, branch=branch_name)
 
 
 @tool
 def list_repository_files(directory: str = "") -> str:
-    """List files in a directory (default repo root)."""
+    """List files in a repository directory (default: repo root)."""
     try:
         repo = _get_repo()
         contents = repo.get_contents(directory, ref="main")
-        return "\n".join([f"{c.type}: {c.path}" for c in contents])
-    except Exception as e:
-        return f"❌ Error listing directory '{directory}': {e}"
+        items = contents if isinstance(contents, list) else [contents]
+        return "\n".join(f"{item.type}: {item.path}" for item in items)
+    except GithubException as exc:
+        logger.error("Failed to list directory", directory=directory, error=str(exc))
+        return f"Error listing directory '{directory}': {exc}"
 
 
 @tool
-def create_update_branch(branch_name: str, file_path: str, new_content: str, commit_message: str) -> str:
-    """Create/update branch and commit new file content."""
-    if not re.match(r"^[\w\-/]+$", branch_name):
-        return "❌ Invalid branch name format."
-    return _commit_file_to_branch(file_path, new_content, commit_message, branch_name)
-
-
-@tool
-def replace_code_in_branch(file_path: str, find_text: str, replace_with: str, branch_name: str, commit_message: str) -> str:
-    """Replace substring in a file on a dedicated branch (safe)."""
-    repo = _get_repo()
-
-    # Always try getting from branch, else fallback to main
+def read_file_content(file_path: str) -> str:
+    """Read a file's contents from the repo's main branch."""
     try:
-        file_content = repo.get_contents(file_path, ref=branch_name)
-    except GithubException:
-        file_content = repo.get_contents(file_path, ref="main")
-
-    decoded = file_content.decoded_content.decode("utf-8")
-
-    if find_text not in decoded:
-        return f"❌ Text not found: '{find_text}' in {file_path}"
-
-    new_content = decoded.replace(find_text, replace_with)
-
-    return _commit_file_to_branch(file_path, new_content, commit_message, branch_name)
+        return _read_file(_get_repo(), file_path, ref="main")
+    except GithubException as exc:
+        logger.error("Failed to read file", file_path=file_path, error=str(exc))
+        return f"Error reading file '{file_path}': {exc}"
 
 
 @tool
-def upload_file_to_repo(file_path: str, file_content_base64: str, commit_message: str, branch_name: str) -> str:
-    """Upload binary file to repo."""
-    decoded = base64.b64decode(file_content_base64)
-    return _commit_file_to_branch(file_path, decoded, commit_message, branch_name)
+def apply_content_edit(
+    target_field: str, new_value: str, branch_name: str, commit_message: str
+) -> str:
+    """Edit one manifest-declared field in site-content.json and commit it to a branch.
+
+    Args:
+        target_field: Manifest field path, e.g. 'education.entries[0].cgpa'.
+        new_value: The new value, as a string.
+        branch_name: Branch to commit the change to.
+        commit_message: Commit message for the change.
+    """
+    try:
+        repo = _get_repo()
+        manifest = load_manifest(_read_file(repo, _MANIFEST_PATH, ref="main"))
+        content_json = _read_file(repo, _CONTENT_PATH, ref="main")
+        updated_json = apply_edit(content_json, manifest, target_field, new_value)
+        _commit_file_to_branch(_CONTENT_PATH, updated_json, commit_message, branch_name)
+        return f"Updated '{target_field}' on branch '{branch_name}'"
+    except ValueError as exc:
+        logger.warning("Rejected invalid content edit", target_field=target_field, error=str(exc))
+        return f"Error: {exc}"
+    except GithubException as exc:
+        logger.error("Failed to apply content edit", target_field=target_field, error=str(exc))
+        return f"Error applying edit: {exc}"
+
+
+@tool
+def create_update_branch(
+    branch_name: str, file_path: str, new_content: str, commit_message: str
+) -> str:
+    """Create or update a branch with arbitrary file content (generic GitOps utility)."""
+    try:
+        _commit_file_to_branch(file_path, new_content, commit_message, branch_name)
+        return f"Committed '{file_path}' to branch '{branch_name}'"
+    except GithubException as exc:
+        logger.error("Failed to commit to branch", branch=branch_name, error=str(exc))
+        return f"Error committing to branch: {exc}"
 
 
 @tool
 def create_pull_request(branch_name: str, title: str, body: str = "") -> str:
-    """Create PR to main."""
+    """Create a pull request from `branch_name` into main."""
     try:
         repo = _get_repo()
-        repo.get_branch(branch_name)
         pr = repo.create_pull(title=title, body=body, head=branch_name, base="main")
-        return (
-            f"📬 PR Created\n"
-            f"🌿 Branch: {branch_name}\n"
-            f"🔢 PR Number: {pr.number}\n"
-            f"🔗 URL: {pr.html_url}"
-        )
-    except GithubException as e:
-        if "already exists" in str(e).lower():
-            return f"⚠️ PR already exists for '{branch_name}'"
-        return f"❌ Error creating PR: {e}"
+        return f"PR #{pr.number} created: {pr.html_url}"
+    except GithubException as exc:
+        if "already exists" in str(exc).lower():
+            return f"PR already exists for '{branch_name}'"
+        logger.error("Failed to create PR", branch=branch_name, error=str(exc))
+        return f"Error creating PR: {exc}"
 
 
 @tool
 def merge_pull_request(branch_name: str) -> str:
-    """Merge open PR from branch."""
+    """Merge the open pull request from `branch_name` into main."""
     try:
         repo = _get_repo()
-        pulls = repo.get_pulls(state="open", base="main")
-
-        pr = next((p for p in pulls if p.head.ref == branch_name), None)
-        if not pr:
-            return f"❌ No open PR found for '{branch_name}'."
-
+        pr = next(
+            (p for p in repo.get_pulls(state="open", base="main") if p.head.ref == branch_name),
+            None,
+        )
+        if pr is None:
+            return f"No open PR found for '{branch_name}'"
         pr.merge()
-        return f"🎉 MERGED: PR #{pr.number} from {branch_name}"
-    except Exception as e:
-        return f"❌ Error merging: {e}"
+        return f"Merged PR #{pr.number} from {branch_name}"
+    except GithubException as exc:
+        logger.error("Failed to merge PR", branch=branch_name, error=str(exc))
+        return f"Error merging PR: {exc}"
 
 
 @tool
 def get_recent_commits(branch_name: str = "main", count: int = 5) -> str:
-    """Fetch recent commits from a branch."""
+    """Fetch the most recent commits from a branch."""
     try:
         repo = _get_repo()
-        commits = repo.get_commits(sha=branch_name)[:count]
+        commits: list[Commit] = list(repo.get_commits(sha=branch_name)[:count])
         return "\n".join(
-            [f"• {c.sha[:7]} - {c.commit.message} (by {c.commit.author.name})" for c in commits]
+            f"{commit.sha[:7]} - {commit.commit.message} (by {commit.commit.author.name})"
+            for commit in commits
         )
-    except Exception as e:
-        return f"❌ Error fetching commits: {e}"
+    except GithubException as exc:
+        logger.error("Failed to fetch commits", branch=branch_name, error=str(exc))
+        return f"Error fetching commits: {exc}"
 
 
 AVAILABLE_TOOLS = [
     read_file_content,
     list_repository_files,
+    apply_content_edit,
     create_update_branch,
-    replace_code_in_branch,
-    upload_file_to_repo,
     create_pull_request,
     merge_pull_request,
     get_recent_commits,
 ]
-
