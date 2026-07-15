@@ -1,9 +1,11 @@
 """Structured LLM output schemas the planner is constrained to produce.
 
-Binding the LLM call to `AgentDecision` via `with_structured_output` means
-`EditPlan.new_value` is validated as `str` by Pydantic before it can ever
-reach a file write — this is what prevents an LLM from silently emitting a
-bare JSON number (e.g. `9` instead of `"9.0"`) and corrupting a value.
+Binding the LLM call to `AgentDecision` via `with_structured_output` keeps the
+planner inside a closed action space and forces every value through Pydantic
+before it can reach a file write. `EditPlan.item` values and `EditPlan.value`
+stay `str` (the type-safety guard that fixed the original CGPA bug); numeric
+coercion (e.g. a skill rating) happens later, in `content_editor.build_item`,
+against the collection template.
 """
 
 from __future__ import annotations
@@ -11,6 +13,8 @@ from __future__ import annotations
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+EditOperation = Literal["set", "add_item", "edit_item", "remove_item", "append_string", "set_asset"]
 
 
 class RepoQueryPlan(BaseModel):
@@ -23,15 +27,43 @@ class RepoQueryPlan(BaseModel):
 
 
 class EditPlan(BaseModel):
-    """A validated request to change exactly one manifest field in site-content.json."""
+    """A validated, operation-carrying edit request against site-content.json.
 
-    target_field: str = Field(
-        ...,
-        description="Manifest field path, e.g. 'education.entries[0].cgpa'",
+    Only the fields relevant to `operation` need be set:
+    - set            -> target_field, value
+    - add_item       -> collection_path, item
+    - edit_item      -> collection_path, item_identifier, item
+    - remove_item    -> collection_path, item_identifier
+    - append_string  -> array_path, value
+    - set_asset      -> asset_field   (the file itself comes from the attachment)
+    """
+
+    operation: EditOperation = Field(..., description="Which edit operation to perform")
+    target_field: str | None = Field(
+        default=None, description="Scalar field path, for operation 'set'"
     )
-    new_value: str = Field(
-        ...,
-        description="The new value, always as a string regardless of the field's semantic type",
+    collection_path: str | None = Field(
+        default=None,
+        description="Collection path for item ops, e.g. 'projects' or 'skillCategories[Programming].skills'",  # noqa: E501
+    )
+    array_path: str | None = Field(
+        default=None, description="String-array path, for operation 'append_string'"
+    )
+    item_identifier: str | None = Field(
+        default=None,
+        description="Identifier of the existing item to edit/remove (its identifyBy value)",
+    )
+    item: dict[str, str] | None = Field(
+        default=None,
+        description="Field->value map for add_item/edit_item. ONLY values the user actually gave; "
+        "omit anything they didn't provide (the system will ask). Never invent values.",
+    )
+    value: str | None = Field(
+        default=None, description="New value for 'set' or the string for 'append_string'"
+    )
+    asset_field: str | None = Field(
+        default=None,
+        description="Content field to point at an uploaded file, e.g. 'hero.resumeUrl' (set_asset)",
     )
     reasoning: str = Field(
         ..., description="One-sentence justification, shown to the human for approval"
@@ -43,15 +75,15 @@ class EditPlan(BaseModel):
 
 
 class AgentDecision(BaseModel):
-    """Top-level planner output: exactly one of a repo query, an edit plan, or a direct answer."""
+    """Top-level planner output: browse the repo, propose an edit, or answer directly."""
 
-    next_action: Literal["list", "read", "plan_edit", "answer"] = Field(
+    next_action: Literal["list", "read", "propose_edit", "answer"] = Field(
         ..., description="Which action the agent should take next"
     )
     repo_query: RepoQueryPlan | None = Field(
         default=None, description="Set when next_action is 'list' or 'read'"
     )
     edit_plan: EditPlan | None = Field(
-        default=None, description="Set when next_action is 'plan_edit'"
+        default=None, description="Set when next_action is 'propose_edit'"
     )
     direct_answer: str | None = Field(default=None, description="Set when next_action is 'answer'")

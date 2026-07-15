@@ -26,12 +26,24 @@ class CommandRequest(BaseModel):
 
 
 class CommandResponse(BaseModel):
-    """Response returned to the chat widget for a command or approval."""
+    """Response returned to the chat widget for a command, reply, or approval."""
 
-    status: str = Field(..., description="WAITING_CONFIRMATION | SUCCESS | CANCELLED | ERROR")
-    message: str = Field(..., description="Human-readable result or next-step prompt")
+    status: str = Field(
+        ...,
+        description="NEEDS_INPUT | WAITING_CONFIRMATION | PROCESSING | SUCCESS | CANCELLED | ERROR",
+    )
+    message: str = Field(..., description="Human-readable result, question, or next-step prompt")
     preview_url: str | None = Field(
         default=None, description="Vercel preview URL, set when a change is awaiting approval"
+    )
+
+
+class ReplyRequest(BaseModel):
+    """A free-text answer to a clarification question the agent asked."""
+
+    text: str = Field(..., description="The user's answer to the agent's last question")
+    thread_id: str = Field(
+        default="default_thread", description="Thread id returned by the original /agent/chat call"
     )
 
 

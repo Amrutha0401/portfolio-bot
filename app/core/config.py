@@ -38,7 +38,7 @@ class Settings(BaseSettings):
 
     api_title: str = "Portfolio Admin Agent"
     repo_name: str = "Amrutha0401/portfolio"
-    nvidia_model: str = "nvidia/nemotron-3-nano-30b-a3b"
+    nvidia_model: str = "nvidia/nemotron-3-super-120b-a12b"
     azure_key_vault_url: str = ""
 
     vercel_project_id: str = ""

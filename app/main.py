@@ -1,4 +1,10 @@
-"""FastAPI app exposing the portfolio GitOps agent to the admin chat widget."""
+"""FastAPI app exposing the portfolio GitOps agent to the admin chat widget.
+
+Three resume-capable entry points share one graph, distinguished only by what
+value they feed back in: /agent/chat starts a run; /agent/reply resumes a
+clarification pause with the user's free-text answer; /agent/approve resumes an
+approval pause with yes/no. All three read the paused state the same way.
+"""
 
 from __future__ import annotations
 
@@ -16,7 +22,7 @@ from app.core.config import get_settings
 from app.core.logging_setup import configure_logging
 from app.core.security import verify_admin
 from app.core.tracing import build_langfuse_callbacks
-from app.models.schemas import ApproveRequest, CommandRequest, CommandResponse
+from app.models.schemas import ApproveRequest, CommandRequest, CommandResponse, ReplyRequest
 
 configure_logging()
 
@@ -50,6 +56,38 @@ def _last_ai_message(events: list[dict[str, Any]]) -> str:
     return "Processing..."
 
 
+def _run_response(config: RunnableConfig, events: list[dict[str, Any]]) -> CommandResponse:
+    """Translate the paused/finished graph state into a widget response."""
+    values = graph.get_state(config).values
+    next_action = values.get("next_action")
+
+    if next_action == "await_clarify":
+        return CommandResponse(
+            status="NEEDS_INPUT",
+            message=values.get("clarify_question") or "Could you give me more detail?",
+        )
+    if next_action == "await_approval":
+        preview_url = values.get("preview_url")
+        return CommandResponse(
+            status="WAITING_CONFIRMATION",
+            message=f"{_last_ai_message(events)}\n\nApprove to deploy or reject to cancel.",
+            preview_url=preview_url,
+        )
+    return CommandResponse(status="PROCESSING", message=_last_ai_message(events))
+
+
+async def _drive(config: RunnableConfig, graph_input: Any) -> CommandResponse:  # noqa: ANN401
+    """Stream the graph from an input (initial state or a resume Command) and summarize."""
+    events: list[dict[str, Any]] = []
+    try:
+        async for event in graph.astream(graph_input, config=config):
+            events.append(event)
+    except Exception as exc:  # surfaced to the caller as a structured error
+        logger.error("Graph execution error", error=str(exc))
+        return CommandResponse(status="ERROR", message=str(exc))
+    return _run_response(config, events)
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     """Liveness probe."""
@@ -64,47 +102,24 @@ def auth_verify() -> dict[str, str]:
 
 @app.post("/agent/chat", response_model=CommandResponse, dependencies=[Depends(verify_admin)])
 async def agent_chat(request: CommandRequest) -> CommandResponse:
-    """Run a natural-language command through the planning agent."""
+    """Start a run from a natural-language command (with an optional attachment)."""
     config = _thread_config(request.thread_id)
-    events: list[dict[str, Any]] = []
     initial_messages: list[BaseMessage] = [HumanMessage(content=request.command)]
+    return await _drive(config, {"messages": initial_messages, "attachment": request.file_data})
 
-    try:
-        async for event in graph.astream({"messages": initial_messages}, config=config):
-            events.append(event)
-    except Exception as exc:
-        logger.error("Graph execution error", error=str(exc))
-        return CommandResponse(status="ERROR", message=str(exc))
 
-    state = graph.get_state(config)
-    next_action = state.values.get("next_action")
-    preview_url = state.values.get("preview_url")
-
-    if next_action == "await_approval":
-        return CommandResponse(
-            status="WAITING_CONFIRMATION",
-            message=f"Preview: {preview_url}. Approve to deploy or reject to cancel.",
-            preview_url=preview_url,
-        )
-
-    return CommandResponse(status="PROCESSING", message=_last_ai_message(events))
+@app.post("/agent/reply", response_model=CommandResponse, dependencies=[Depends(verify_admin)])
+async def agent_reply(request: ReplyRequest) -> CommandResponse:
+    """Resume a clarification pause with the user's free-text answer."""
+    config = _thread_config(request.thread_id)
+    return await _drive(config, Command(resume=request.text))
 
 
 @app.post("/agent/approve", response_model=CommandResponse, dependencies=[Depends(verify_admin)])
 async def agent_approve(request: ApproveRequest) -> CommandResponse:
-    """Resume a paused approval with the human's yes/no decision."""
+    """Resume an approval pause with the human's yes/no decision."""
     config = _thread_config(request.thread_id)
-    resume_value = "yes" if request.approved else "no"
-    events: list[dict[str, Any]] = []
-
-    try:
-        async for event in graph.astream(Command(resume=resume_value), config=config):
-            events.append(event)
-    except Exception as exc:
-        logger.error("Graph resume error", error=str(exc))
-        return CommandResponse(status="ERROR", message=str(exc))
-
-    return CommandResponse(
-        status="SUCCESS" if request.approved else "CANCELLED",
-        message=_last_ai_message(events),
-    )
+    response = await _drive(config, Command(resume="yes" if request.approved else "no"))
+    if response.status == "PROCESSING":
+        response.status = "SUCCESS" if request.approved else "CANCELLED"
+    return response

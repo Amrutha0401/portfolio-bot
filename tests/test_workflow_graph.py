@@ -1,11 +1,13 @@
 """Full graph runs with the LLM, GitHub, and Vercel calls mocked.
 
-Covers both resume paths of the native `interrupt()` / `Command(resume=...)`
-human-in-the-loop flow: approve (-> deployer) and reject (-> cancelled, no PR).
+Exercises the Phase-2 flow: a fully-specified edit goes straight to approval; an
+under-specified add pauses to clarify (batched), resumes, then proceeds; remove
+and reject paths behave; and set_asset asks for a file when none is attached.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 from typing import Any
 from unittest.mock import MagicMock
@@ -16,16 +18,21 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 
 from app.agents import workflow
+from app.agents.tools import SCHEMA_PATH
 from app.models.plans import AgentDecision, EditPlan
 
-_EDIT_PLAN = EditPlan(
-    target_field="education.entries[0].cgpa",
-    new_value="9.0",
-    reasoning="User asked to update their CGPA.",
-    branch_name="update-cgpa",
-    commit_message="Update CGPA",
-)
-_EDIT_DECISION = AgentDecision(next_action="plan_edit", edit_plan=_EDIT_PLAN)
+_BASE: dict[str, Any] = {"reasoning": "r", "branch_name": "edit-branch", "commit_message": "Edit"}
+_OK_COMMIT = json.dumps({"status": "ok", "message": "committed", "commit_sha": "abc12345"})
+
+
+class _Script:
+    """A stand-in for the structured LLM: returns preset decisions in order."""
+
+    def __init__(self) -> None:
+        self.decisions: list[AgentDecision] = []
+
+    def __call__(self, *_a: Any, **_k: Any) -> AgentDecision:
+        return self.decisions.pop(0)
 
 
 @pytest.fixture
@@ -34,132 +41,183 @@ def thread_config() -> RunnableConfig:
 
 
 @pytest.fixture(autouse=True)
-def _mock_planner_llm(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Force the planner to always emit a fixed edit plan, without calling NVIDIA."""
-    fake_structured_llm = MagicMock()
-    fake_structured_llm.invoke.return_value = _EDIT_DECISION
-    fake_llm = MagicMock()
-    fake_llm.with_structured_output.return_value = fake_structured_llm
-    monkeypatch.setattr(workflow, "_get_llm", lambda: fake_llm)
+def _mock_llm(monkeypatch: pytest.MonkeyPatch) -> _Script:
+    script = _Script()
+    structured = MagicMock()
+    structured.invoke.side_effect = script
+    llm = MagicMock()
+    llm.with_structured_output.return_value = structured
+    monkeypatch.setattr(workflow, "_get_llm", lambda: llm)
+    return script
 
 
 @pytest.fixture(autouse=True)
-def _mock_manifest_read(monkeypatch: pytest.MonkeyPatch, sample_manifest_json: str) -> None:
-    """Skip the real GitHub read for content-manifest.json."""
-    fake_tool = MagicMock()
-    fake_tool.invoke.return_value = sample_manifest_json
-    monkeypatch.setattr(workflow, "read_file_content", fake_tool)
+def _mock_reads(
+    monkeypatch: pytest.MonkeyPatch, sample_schema_json: str, sample_full_content_json: str
+) -> None:
+    fake = MagicMock()
+    fake.invoke.side_effect = lambda arg: (
+        sample_schema_json if arg["file_path"] == SCHEMA_PATH else sample_full_content_json
+    )
+    monkeypatch.setattr(workflow, "read_file_content", fake)
 
 
 @pytest.fixture(autouse=True)
-def _mock_no_vercel_token(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ensure field_edit_node skips the real Vercel API call."""
+def _mock_no_vercel(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = workflow.get_settings()
     monkeypatch.setattr(settings, "vercel_api_token", "")
     monkeypatch.setattr(settings, "vercel_project_id", "")
 
 
-async def _run_to_first_pause(config: RunnableConfig) -> dict[str, Any]:
-    async for _ in workflow.graph.astream(
-        {"messages": [HumanMessage(content="update my cgpa to 9.0")]}, config=config
-    ):
+@pytest.fixture
+def commit(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    fake = MagicMock(invoke=MagicMock(return_value=_OK_COMMIT))
+    monkeypatch.setattr(workflow, "commit_site_content", fake)
+    return fake
+
+
+@pytest.fixture
+def pr_tools(monkeypatch: pytest.MonkeyPatch) -> tuple[MagicMock, MagicMock]:
+    create = MagicMock(invoke=MagicMock(return_value="PR #1 created"))
+    merge = MagicMock(invoke=MagicMock(return_value="Merged PR #1"))
+    monkeypatch.setattr(workflow, "create_pull_request", create)
+    monkeypatch.setattr(workflow, "merge_pull_request", merge)
+    return create, merge
+
+
+async def _run(config: RunnableConfig, graph_input: Any) -> dict[str, Any]:
+    async for _ in workflow.graph.astream(graph_input, config=config):
         pass
     return workflow.graph.get_state(config).values
 
 
-@pytest.mark.asyncio
-async def test_edit_plan_pauses_for_approval(
-    monkeypatch: pytest.MonkeyPatch, thread_config: RunnableConfig
-) -> None:
-    fake_apply_edit = MagicMock()
-    fake_apply_edit.invoke.return_value = json.dumps(
-        {
-            "status": "ok",
-            "message": "Updated 'education.entries[0].cgpa' on branch 'update-cgpa'",
-            "commit_sha": "abc1234",
-        }
+def _add_project(item: dict[str, str]) -> AgentDecision:
+    return AgentDecision(
+        next_action="propose_edit",
+        edit_plan=EditPlan(operation="add_item", collection_path="projects", item=item, **_BASE),
     )
-    monkeypatch.setattr(workflow, "apply_content_edit", fake_apply_edit)
 
-    values = await _run_to_first_pause(thread_config)
+
+@pytest.mark.asyncio
+async def test_complete_add_goes_straight_to_approval(
+    _mock_llm: _Script, commit: MagicMock, thread_config: RunnableConfig
+) -> None:
+    _mock_llm.decisions = [
+        _add_project({"title": "New", "short": "s", "techStack": "t", "whatIBuilt": "w"})
+    ]
+    values = await _run(thread_config, {"messages": [HumanMessage("add a project")]})
 
     assert values["next_action"] == "await_approval"
-    assert "pending build" in values["preview_url"]
-    fake_apply_edit.invoke.assert_called_once_with(
-        {
-            "target_field": "education.entries[0].cgpa",
-            "new_value": "9.0",
-            "branch_name": "update-cgpa",
-            "commit_message": "Update CGPA",
-        }
-    )
+    commit.invoke.assert_called_once()
 
 
 @pytest.mark.asyncio
-async def test_approval_deploys_via_pr_create_and_merge(
-    monkeypatch: pytest.MonkeyPatch, thread_config: RunnableConfig
+async def test_underspecified_add_clarifies_then_proceeds(
+    _mock_llm: _Script, commit: MagicMock, thread_config: RunnableConfig
 ) -> None:
-    monkeypatch.setattr(
-        workflow,
-        "apply_content_edit",
-        MagicMock(
-            invoke=MagicMock(
-                return_value=json.dumps(
-                    {
-                        "status": "ok",
-                        "message": "Updated field on branch 'update-cgpa'",
-                        "commit_sha": "abc1234",
-                    }
-                )
-            )
-        ),
-    )
-    fake_create_pr = MagicMock(invoke=MagicMock(return_value="PR #1 created"))
-    fake_merge_pr = MagicMock(invoke=MagicMock(return_value="Merged PR #1"))
-    monkeypatch.setattr(workflow, "create_pull_request", fake_create_pr)
-    monkeypatch.setattr(workflow, "merge_pull_request", fake_merge_pr)
-
-    await _run_to_first_pause(thread_config)
-
-    final_events = [
-        event async for event in workflow.graph.astream(Command(resume="yes"), config=thread_config)
+    _mock_llm.decisions = [
+        _add_project({"title": "New"}),  # missing short/techStack/whatIBuilt
+        _add_project({"title": "New", "short": "s", "techStack": "t", "whatIBuilt": "w"}),
     ]
 
-    fake_create_pr.invoke.assert_called_once()
-    fake_merge_pr.invoke.assert_called_once_with({"branch_name": "update-cgpa"})
-    assert any("deployer" in event for event in final_events)
+    paused = await _run(thread_config, {"messages": [HumanMessage("add a project called New")]})
+    assert paused["next_action"] == "await_clarify"
+    assert "techStack" in paused["clarify_question"]
+    assert "whatIBuilt" in paused["clarify_question"]
+    commit.invoke.assert_not_called()
+
+    resumed = await _run(thread_config, Command(resume="short s, tech t, built w"))
+    assert resumed["next_action"] == "await_approval"
+    commit.invoke.assert_called_once()
 
 
 @pytest.mark.asyncio
-async def test_rejection_cancels_without_deploying(
-    monkeypatch: pytest.MonkeyPatch, thread_config: RunnableConfig
+async def test_approve_deploys_via_pr(
+    _mock_llm: _Script,
+    commit: MagicMock,
+    pr_tools: tuple[MagicMock, MagicMock],
+    thread_config: RunnableConfig,
 ) -> None:
-    monkeypatch.setattr(
-        workflow,
-        "apply_content_edit",
-        MagicMock(
-            invoke=MagicMock(
-                return_value=json.dumps(
-                    {
-                        "status": "ok",
-                        "message": "Updated field on branch 'update-cgpa'",
-                        "commit_sha": "abc1234",
-                    }
-                )
-            )
-        ),
-    )
-    fake_create_pr = MagicMock()
-    fake_merge_pr = MagicMock()
-    monkeypatch.setattr(workflow, "create_pull_request", fake_create_pr)
-    monkeypatch.setattr(workflow, "merge_pull_request", fake_merge_pr)
+    create, merge = pr_tools
+    _mock_llm.decisions = [
+        _add_project({"title": "New", "short": "s", "techStack": "t", "whatIBuilt": "w"})
+    ]
+    await _run(thread_config, {"messages": [HumanMessage("add a project")]})
 
-    await _run_to_first_pause(thread_config)
+    await _run(thread_config, Command(resume="yes"))
+    create.invoke.assert_called_once()
+    merge.invoke.assert_called_once_with({"branch_name": "edit-branch"})
 
-    async for _ in workflow.graph.astream(Command(resume="no"), config=thread_config):
-        pass
 
-    values = workflow.graph.get_state(thread_config).values
+@pytest.mark.asyncio
+async def test_reject_opens_no_pr(
+    _mock_llm: _Script,
+    commit: MagicMock,
+    pr_tools: tuple[MagicMock, MagicMock],
+    thread_config: RunnableConfig,
+) -> None:
+    create, merge = pr_tools
+    _mock_llm.decisions = [
+        AgentDecision(
+            next_action="propose_edit",
+            edit_plan=EditPlan(
+                operation="remove_item",
+                collection_path="projects",
+                item_identifier="Fake News Detector",
+                **_BASE,
+            ),
+        )
+    ]
+    paused = await _run(thread_config, {"messages": [HumanMessage("remove Fake News Detector")]})
+    assert paused["next_action"] == "await_approval"
+
+    values = await _run(thread_config, Command(resume="no"))
     assert values["next_action"] == "cancel"
-    fake_create_pr.invoke.assert_not_called()
-    fake_merge_pr.invoke.assert_not_called()
+    create.invoke.assert_not_called()
+    merge.invoke.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_set_asset_without_attachment_asks_for_a_file(
+    _mock_llm: _Script, thread_config: RunnableConfig
+) -> None:
+    _mock_llm.decisions = [
+        AgentDecision(
+            next_action="propose_edit",
+            edit_plan=EditPlan(operation="set_asset", asset_field="hero.resumeUrl", **_BASE),
+        )
+    ]
+    values = await _run(
+        thread_config, {"messages": [HumanMessage("update my resume")], "attachment": None}
+    )
+    assert values["next_action"] == "await_clarify"
+    assert "attach" in values["clarify_question"].lower()
+
+
+@pytest.mark.asyncio
+async def test_set_asset_with_attachment_uploads(
+    _mock_llm: _Script, monkeypatch: pytest.MonkeyPatch, thread_config: RunnableConfig
+) -> None:
+    upload = MagicMock(invoke=MagicMock(return_value=_OK_COMMIT))
+    monkeypatch.setattr(workflow, "upload_asset_and_point", upload)
+    _mock_llm.decisions = [
+        AgentDecision(
+            next_action="propose_edit",
+            edit_plan=EditPlan(operation="set_asset", asset_field="hero.resumeUrl", **_BASE),
+        )
+    ]
+    attachment = {
+        "name": "resume.pdf",
+        "type": "application/pdf",
+        "content": base64.b64encode(b"%PDF-1.4 fake").decode(),
+    }
+    values = await _run(
+        thread_config,
+        {"messages": [HumanMessage("use this as my resume")], "attachment": attachment},
+    )
+    assert values["next_action"] == "await_approval"
+    upload.invoke.assert_called_once()
+    # The committed asset path is content-hashed under public/.
+    call_args = upload.invoke.call_args.args[0]
+    assert call_args["asset_repo_path"].startswith("public/resume-")
+    assert call_args["asset_repo_path"].endswith(".pdf")

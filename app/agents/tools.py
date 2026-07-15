@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 
@@ -13,11 +14,10 @@ from langchain_core.tools import tool
 from loguru import logger
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
-from app.agents.content_editor import apply_edit, load_manifest
 from app.core.config import get_settings
 
-_CONTENT_PATH = "src/content/site-content.json"
-_MANIFEST_PATH = "src/content/content-manifest.json"
+CONTENT_PATH = "src/content/site-content.json"
+SCHEMA_PATH = "src/content/content-schema.json"
 
 _github_retry = retry(
     reraise=True,
@@ -51,29 +51,25 @@ def _read_file(repo: Repository, file_path: str, ref: str) -> str:
 
 
 @_github_retry
-def _commit_file_to_branch(
-    file_path: str, new_content: str, commit_message: str, branch_name: str
-) -> str:
-    """Commit `new_content` for `file_path` to a fresh branch cut from the latest main.
+def _ensure_fresh_branch(branch_name: str) -> None:
+    """Recreate `branch_name` from the current tip of main (delete if it exists).
 
-    Recreates `branch_name` from the current tip of main every time, so stale
-    branch state can never cause a commit to land against outdated content.
-
-    Returns:
-        The SHA of the new commit. Branch names get reused across edits (e.g.
-        every CGPA update recreates "update-cgpa"), so a Vercel preview lookup
-        that only matches on branch name can return an older, already-built
-        deployment from a previous edit to the same branch. Matching on this
-        exact commit SHA instead is what actually guarantees the fresh preview.
+    This is what guarantees an edit lands against up-to-date content and never
+    stale branch state.
     """
     repo = _get_repo()
     main_sha = repo.get_branch("main").commit.sha
-
     with contextlib.suppress(GithubException):
         repo.get_git_ref(f"heads/{branch_name}").delete()
-
     repo.create_git_ref(ref=f"refs/heads/{branch_name}", sha=main_sha)
 
+
+@_github_retry
+def _commit_file(
+    file_path: str, new_content: str | bytes, commit_message: str, branch_name: str
+) -> str:
+    """Commit `new_content` for `file_path` to an existing branch. Returns the commit SHA."""
+    repo = _get_repo()
     try:
         existing = _as_single_file(repo.get_contents(file_path, ref=branch_name), file_path)
         result = repo.update_file(
@@ -81,10 +77,22 @@ def _commit_file_to_branch(
         )
     except GithubException:
         result = repo.create_file(file_path, commit_message, new_content, branch=branch_name)
-
     commit_sha: str = result["commit"].sha
     logger.info("Committed change", file_path=file_path, branch=branch_name, commit_sha=commit_sha)
     return commit_sha
+
+
+def _commit_file_to_branch(
+    file_path: str, new_content: str, commit_message: str, branch_name: str
+) -> str:
+    """Recreate `branch_name` from main, then commit `new_content`. Returns the commit SHA.
+
+    Branch names get reused across edits (e.g. every CGPA update recreates
+    "update-cgpa"), so the returned SHA is what lets a Vercel preview lookup
+    match the exact fresh deployment rather than an older one on the same branch.
+    """
+    _ensure_fresh_branch(branch_name)
+    return _commit_file(file_path, new_content, commit_message, branch_name)
 
 
 @tool
@@ -111,44 +119,64 @@ def read_file_content(file_path: str) -> str:
 
 
 @tool
-def apply_content_edit(
-    target_field: str, new_value: str, branch_name: str, commit_message: str
-) -> str:
-    """Edit one manifest-declared field in site-content.json and commit it to a branch.
+def commit_site_content(new_content: str, branch_name: str, commit_message: str) -> str:
+    """Commit a full, pre-computed site-content.json body to a fresh branch.
 
-    Args:
-        target_field: Manifest field path, e.g. 'education.entries[0].cgpa'.
-        new_value: The new value, as a string.
-        branch_name: Branch to commit the change to.
-        commit_message: Commit message for the change.
+    The new content is produced by the graph via app.agents.content_editor (pure,
+    validated); this tool only performs the GitHub commit.
 
     Returns:
-        JSON: `{"status": "ok", "message": ..., "commit_sha": ...}` on success,
-        or `{"status": "error", "message": ...}` on failure. `commit_sha` lets
-        the caller look up the exact Vercel deployment for this edit, rather
-        than an older deployment that happens to share the same branch name.
+        JSON `{"status": "ok", "message": ..., "commit_sha": ...}` on success, or
+        `{"status": "error", "message": ...}` on a GitHub failure. `commit_sha`
+        lets the caller match the exact Vercel preview deployment for this edit.
     """
     try:
-        repo = _get_repo()
-        manifest = load_manifest(_read_file(repo, _MANIFEST_PATH, ref="main"))
-        content_json = _read_file(repo, _CONTENT_PATH, ref="main")
-        updated_json = apply_edit(content_json, manifest, target_field, new_value)
-        commit_sha = _commit_file_to_branch(
-            _CONTENT_PATH, updated_json, commit_message, branch_name
-        )
+        commit_sha = _commit_file_to_branch(CONTENT_PATH, new_content, commit_message, branch_name)
         return json.dumps(
             {
                 "status": "ok",
-                "message": f"Updated '{target_field}' on branch '{branch_name}'",
+                "message": f"Committed content change to '{branch_name}'",
                 "commit_sha": commit_sha,
             }
         )
-    except ValueError as exc:
-        logger.warning("Rejected invalid content edit", target_field=target_field, error=str(exc))
-        return json.dumps({"status": "error", "message": str(exc)})
     except GithubException as exc:
-        logger.error("Failed to apply content edit", target_field=target_field, error=str(exc))
-        return json.dumps({"status": "error", "message": f"Error applying edit: {exc}"})
+        logger.error("Failed to commit content", branch=branch_name, error=str(exc))
+        return json.dumps({"status": "error", "message": f"Error committing: {exc}"})
+
+
+@tool
+def upload_asset_and_point(
+    asset_repo_path: str,
+    asset_content_b64: str,
+    updated_content_json: str,
+    branch_name: str,
+    commit_message: str,
+) -> str:
+    """Commit an uploaded binary asset plus the site-content.json pointer to one branch.
+
+    Two commits land on the freshly-recreated branch: the decoded binary at
+    `asset_repo_path` (e.g. 'public/photo-ab12cd34.jpg'), then the updated
+    site-content.json (which points a field at the new asset URL).
+
+    Returns:
+        JSON `{"status": "ok", "message": ..., "commit_sha": ...}` where
+        commit_sha is the *final* (pointer) commit, or `{"status": "error", ...}`.
+    """
+    try:
+        asset_bytes = base64.b64decode(asset_content_b64)
+        _ensure_fresh_branch(branch_name)
+        _commit_file(asset_repo_path, asset_bytes, f"Add asset {asset_repo_path}", branch_name)
+        commit_sha = _commit_file(CONTENT_PATH, updated_content_json, commit_message, branch_name)
+        return json.dumps(
+            {
+                "status": "ok",
+                "message": f"Uploaded {asset_repo_path} and updated content on '{branch_name}'",
+                "commit_sha": commit_sha,
+            }
+        )
+    except (GithubException, ValueError) as exc:
+        logger.error("Failed to upload asset", asset=asset_repo_path, error=str(exc))
+        return json.dumps({"status": "error", "message": f"Error uploading asset: {exc}"})
 
 
 @tool
@@ -214,7 +242,8 @@ def get_recent_commits(branch_name: str = "main", count: int = 5) -> str:
 AVAILABLE_TOOLS = [
     read_file_content,
     list_repository_files,
-    apply_content_edit,
+    commit_site_content,
+    upload_asset_and_point,
     create_update_branch,
     create_pull_request,
     merge_pull_request,
