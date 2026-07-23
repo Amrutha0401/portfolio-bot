@@ -17,6 +17,10 @@ from typing import Any
 
 from app.agents.content_editor import Collection, ContentSchema
 
+# Max chars of a fetched file shown to the planner. Large enough to hold the
+# page component in full so the code lane can copy an exact old_string.
+_FILE_VIEW_LIMIT = 60000
+
 
 def _fmt_fields(collection: Collection) -> str:
     required = [f.name for f in collection.fields if f.required and f.auto is None]
@@ -68,6 +72,17 @@ def render_schema(schema: ContentSchema) -> str:
         )
         for asset in schema.assets:
             lines.append(f"  - {asset.field} [{asset.kind}]: {asset.description}")
+
+    if schema.codeFiles:
+        lines.append("")
+        lines.append(
+            "CODE FILES  (operation 'edit_code' — ONLY for design/layout/animation/behavior "
+            "changes that are not stored as content, e.g. colors, spacing, the theme). "
+            "You MUST first 'read' the file, then propose file_path + an exact old_string "
+            "(copied verbatim from what you read, unique in the file) + new_string:"
+        )
+        for code_file in schema.codeFiles:
+            lines.append(f"  - {code_file.path}: {code_file.description}")
     return "\n".join(lines)
 
 
@@ -152,6 +167,19 @@ def render_attachment(state: dict[str, Any]) -> str:
     )
 
 
+def render_read_state(state: dict[str, Any]) -> str:
+    """A decisive directive once a file has been read, to stop the browse loop."""
+    file_content = state.get("file_content")
+    if not file_content or str(file_content).startswith("Error"):
+        return "(no file read yet)"
+    return (
+        "YOU HAVE ALREADY READ A FILE — its full content is in FILE CONTENT below. "
+        "Do NOT read or list again. If the user asked for a code/design change, you now "
+        "have everything you need: propose_edit with operation=edit_code, copying a short, "
+        "UNIQUE snippet from that file as old_string and giving its new_string."
+    )
+
+
 def build_planner_context(
     schema: ContentSchema, content_json: str, state: dict[str, Any]
 ) -> dict[str, str]:
@@ -161,6 +189,9 @@ def build_planner_context(
         "current_content": render_content_summary(content_json, schema),
         "pending": render_pending(state),
         "attachment": render_attachment(state),
+        "read_state": render_read_state(state),
         "repo_structure": state.get("repo_structure") or "(none fetched)",
-        "file_content": (state.get("file_content") or "(none fetched)")[:4000],
+        # A code file must be shown large enough for the planner to copy an exact
+        # old_string; content files are small so the wider cap is harmless.
+        "file_content": (state.get("file_content") or "(none fetched)")[:_FILE_VIEW_LIMIT],
     }

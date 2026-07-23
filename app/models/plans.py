@@ -14,7 +14,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-EditOperation = Literal["set", "add_item", "edit_item", "remove_item", "append_string", "set_asset"]
+EditOperation = Literal[
+    "set", "add_item", "edit_item", "remove_item", "append_string", "set_asset", "edit_code"
+]
 
 
 class RepoQueryPlan(BaseModel):
@@ -36,11 +38,23 @@ class EditPlan(BaseModel):
     - remove_item    -> collection_path, item_identifier
     - append_string  -> array_path, value
     - set_asset      -> asset_field   (the file itself comes from the attachment)
+    - edit_code      -> file_path, old_string, new_string
     """
 
     operation: EditOperation = Field(..., description="Which edit operation to perform")
     target_field: str | None = Field(
         default=None, description="Scalar field path, for operation 'set'"
+    )
+    file_path: str | None = Field(
+        default=None, description="Allowlisted code file to edit, for operation 'edit_code'"
+    )
+    old_string: str | None = Field(
+        default=None,
+        description="Exact snippet to replace, copied verbatim from the file you read (edit_code). "
+        "Must occur exactly once in the file.",
+    )
+    new_string: str | None = Field(
+        default=None, description="Replacement snippet for old_string, for edit_code"
     )
     collection_path: str | None = Field(
         default=None,

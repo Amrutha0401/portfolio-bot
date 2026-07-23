@@ -29,6 +29,7 @@ from langgraph.types import interrupt
 from loguru import logger
 from tenacity import retry, stop_after_attempt, wait_exponential
 
+from app.agents.code_editor import apply_code_edit
 from app.agents.content_editor import (
     ContentSchema,
     add_item,
@@ -45,6 +46,7 @@ from app.agents.context_builder import build_planner_context
 from app.agents.tools import (
     CONTENT_PATH,
     SCHEMA_PATH,
+    commit_code_file,
     commit_site_content,
     create_pull_request,
     list_repository_files,
@@ -54,10 +56,11 @@ from app.agents.tools import (
 )
 from app.core.config import get_settings
 from app.core.prompts import load_prompt
-from app.core.vercel import find_deployment_for_branch
+from app.core.vercel import find_deployment_for_branch, wait_for_build_result
 from app.models.plans import AgentDecision, EditPlan
 
 _CLARIFY_ROUND_CAP = 4
+_QUERY_ROUND_CAP = 3  # max list/read lookups before the planner must act or answer
 
 NextAction = Literal[
     "list",
@@ -82,6 +85,7 @@ class GitOpsState(TypedDict, total=False):
     content_json: str | None
     repo_structure: str | None
     file_content: str | None
+    query_rounds: int
     preview_url: str | None
     attachment: dict[str, str] | None
     # in-progress edit (slot-filling) state
@@ -95,10 +99,20 @@ class GitOpsState(TypedDict, total=False):
 
 
 def _get_llm() -> ChatNVIDIA:
-    """Build the planner LLM."""
+    """Build the planner LLM.
+
+    `max_tokens` is raised well above the default (1024) because an `edit_code`
+    proposal must fit a multi-line old_string + new_string in one structured
+    response; at the default it truncates and `with_structured_output` returns
+    None.
+    """
     settings = get_settings()
     return ChatNVIDIA(
-        model=settings.nvidia_model, api_key=settings.nvidia_api_key, temperature=0, timeout=60
+        model=settings.nvidia_model,
+        api_key=settings.nvidia_api_key,
+        temperature=0,
+        timeout=90,
+        max_tokens=8192,
     )
 
 
@@ -156,6 +170,15 @@ def planner_node(state: GitOpsState) -> dict[str, Any]:
             "messages": [AIMessage(content="I couldn't produce a valid plan, please rephrase.")]
         }
 
+    # Bound the browse loop: if it keeps listing/reading instead of acting, stop.
+    querying = decision.next_action in ("list", "read")
+    if querying and state.get("query_rounds", 0) >= _QUERY_ROUND_CAP:
+        logger.warning("Repo-query loop cap hit", query_rounds=state.get("query_rounds"))
+        return _answer(
+            "I looked around but couldn't pin this down — tell me more specifically what to "
+            "change (for a design tweak, name the element, e.g. 'the Resume button')."
+        )
+
     logger.info("Planner decision", next_action=decision.next_action)
     update: dict[str, Any] = {
         "next_action": decision.next_action,
@@ -177,11 +200,20 @@ def repo_query_node(state: GitOpsState) -> dict[str, Any]:
     if decision is None or decision.repo_query is None:
         return _answer("I couldn't figure out what to look up, please rephrase.")
     query = decision.repo_query
+    rounds = state.get("query_rounds", 0) + 1
     if query.action == "list":
         result = list_repository_files.invoke({"directory": query.target_path})
-        return {"repo_structure": result, "messages": [HumanMessage(content="Listed files.")]}
+        return {
+            "repo_structure": result,
+            "query_rounds": rounds,
+            "messages": [HumanMessage(content="Listed files.")],
+        }
     result = read_file_content.invoke({"file_path": query.target_path})
-    return {"file_content": result, "messages": [HumanMessage(content="Read file.")]}
+    return {
+        "file_content": result,
+        "query_rounds": rounds,
+        "messages": [HumanMessage(content="Read file.")],
+    }
 
 
 # ============================================================
@@ -286,6 +318,15 @@ def prepare_edit_node(state: GitOpsState) -> dict[str, Any]:
                 asset = schema.asset(plan.asset_field)
                 q = f"Please attach the {asset.kind if asset else 'file'} to use, then resend."
                 return _clarify(state, plan, q, merged, ["an attached file"], plan.asset_field)
+        elif op == "edit_code":
+            if plan.file_path is None or schema.code_file(plan.file_path) is None:
+                return _answer(
+                    "I can only edit these design/code files: "
+                    f"{', '.join(c.path for c in schema.codeFiles) or '(none configured)'}."
+                )
+            if not plan.old_string or not plan.new_string:
+                q = f"What exactly should change in {plan.file_path}? Describe the design change."
+                return _clarify(state, plan, q, merged, ["the change to make"], plan.file_path)
     except ValueError as exc:
         return _answer(f"That edit isn't valid: {exc}")
 
@@ -336,6 +377,8 @@ def _summarize(plan: EditPlan, item: dict[str, str]) -> str:
         return f"Add '{plan.value}' to {plan.array_path}."
     if op == "set_asset":
         return f"Point {plan.asset_field} at the uploaded file."
+    if op == "edit_code":
+        return f"Edit code in {plan.file_path} (design/layout change)."
     return "Apply the requested change."
 
 
@@ -359,6 +402,7 @@ def _compute_content_change(
 
 
 async def _resolve_preview(branch_name: str, commit_sha: str) -> str:
+    """Get the fresh preview URL for this commit (quick lookup; content lane)."""
     settings = get_settings()
     if not (settings.vercel_api_token and settings.vercel_project_id):
         return f"pending build for branch '{branch_name}'"
@@ -385,6 +429,8 @@ async def apply_edit_node(state: GitOpsState) -> dict[str, Any]:
     try:
         if plan.operation == "set_asset":
             result_raw = _commit_asset(state, schema, content, plan)
+        elif plan.operation == "edit_code":
+            result_raw = _commit_code_edit(plan)
         else:
             new_json = _compute_content_change(schema, content, plan, item)
             result_raw = commit_site_content.invoke(
@@ -401,6 +447,13 @@ async def apply_edit_node(state: GitOpsState) -> dict[str, Any]:
     if result["status"] != "ok":
         return _answer(result["message"])
 
+    # The code lane gets a build-check: a design edit can fail to compile, and
+    # Vercel's build is the signal. A failed build never reaches approval.
+    if plan.operation == "edit_code":
+        build_error = await _check_code_build(plan.branch_name, result["commit_sha"])
+        if build_error is not None:
+            return _answer(build_error)
+
     preview_url = await _resolve_preview(plan.branch_name, result["commit_sha"])
     summary = _summarize(plan, item)
     return {
@@ -412,6 +465,50 @@ async def apply_edit_node(state: GitOpsState) -> dict[str, Any]:
         "clarify_question": None,
         "messages": [AIMessage(content=f"{summary}\nPreview: {preview_url}")],
     }
+
+
+def _commit_code_edit(plan: EditPlan) -> str:
+    """Read the target file, apply the single anchored edit, and commit it.
+
+    Raises:
+        ValueError: If the file can't be read, or `old_string` doesn't match
+            exactly once (surfaced to the user as a clear, non-fatal message).
+    """
+    file_path = plan.file_path or ""
+    current = str(read_file_content.invoke({"file_path": file_path}))
+    if current.startswith("Error"):
+        raise ValueError(f"couldn't read {file_path}")
+    new_content = apply_code_edit(current, plan.old_string or "", plan.new_string or "")
+    return str(
+        commit_code_file.invoke(
+            {
+                "file_path": file_path,
+                "new_content": new_content,
+                "branch_name": plan.branch_name,
+                "commit_message": plan.commit_message,
+            }
+        )
+    )
+
+
+async def _check_code_build(branch_name: str, commit_sha: str) -> str | None:
+    """Wait for the code edit's build; return an error message if it failed, else None."""
+    settings = get_settings()
+    if not (settings.vercel_api_token and settings.vercel_project_id):
+        return None
+    deployment = await wait_for_build_result(
+        branch_name,
+        settings.vercel_project_id,
+        settings.vercel_team_id,
+        settings.vercel_api_token,
+        commit_sha,
+    )
+    if deployment is not None and deployment.state == "ERROR":
+        return (
+            "That code change broke the Vercel build, so I won't deploy it. "
+            f"Failed preview: {deployment.url}. Try describing the change differently."
+        )
+    return None
 
 
 def _commit_asset(state: GitOpsState, schema: ContentSchema, content: str, plan: EditPlan) -> str:

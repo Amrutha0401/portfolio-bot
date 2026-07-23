@@ -203,6 +203,33 @@ def commit_site_content(new_content: str, branch_name: str, commit_message: str)
 
 
 @tool
+def commit_code_file(
+    file_path: str, new_content: str, branch_name: str, commit_message: str
+) -> str:
+    """Commit a full, pre-computed body for an arbitrary source file to a fresh branch.
+
+    Used by the code lane: the graph reads the file, applies a single anchored
+    edit (app.agents.code_editor), and hands the whole new file here to commit.
+
+    Returns:
+        JSON `{"status": "ok", "message": ..., "commit_sha": ...}` on success, or
+        `{"status": "error", "message": ...}`.
+    """
+    try:
+        commit_sha = _commit_file_to_branch(file_path, new_content, commit_message, branch_name)
+        return json.dumps(
+            {
+                "status": "ok",
+                "message": f"Committed change to '{file_path}' on '{branch_name}'",
+                "commit_sha": commit_sha,
+            }
+        )
+    except _GITHUB_ERRORS as exc:
+        logger.error("Failed to commit code file", file_path=file_path, error=str(exc))
+        return json.dumps({"status": "error", "message": f"Error committing: {exc}"})
+
+
+@tool
 def upload_asset_and_point(
     asset_repo_path: str,
     asset_content_b64: str,

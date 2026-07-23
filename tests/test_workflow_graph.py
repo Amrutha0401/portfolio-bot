@@ -221,3 +221,108 @@ async def test_set_asset_with_attachment_uploads(
     call_args = upload.invoke.call_args.args[0]
     assert call_args["asset_repo_path"].startswith("public/resume-")
     assert call_args["asset_repo_path"].endswith(".pdf")
+
+
+_CODE_FILE = '<h1 className="text-red-500">AMRUTHA</h1>'
+
+
+def _mock_code_read(monkeypatch: pytest.MonkeyPatch, schema_json: str, content_json: str) -> None:
+    """Make read_file_content also return code for the page.tsx path."""
+
+    def read_side(arg: dict[str, str]) -> str:
+        path = arg["file_path"]
+        if path == SCHEMA_PATH:
+            return schema_json
+        if path == "src/app/page.tsx":
+            return _CODE_FILE
+        return content_json
+
+    fake = MagicMock()
+    fake.invoke.side_effect = read_side
+    monkeypatch.setattr(workflow, "read_file_content", fake)
+
+
+def _edit_code(old: str, new: str) -> AgentDecision:
+    return AgentDecision(
+        next_action="propose_edit",
+        edit_plan=EditPlan(
+            operation="edit_code",
+            file_path="src/app/page.tsx",
+            old_string=old,
+            new_string=new,
+            **_BASE,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_edit_code_applies_and_awaits_approval(
+    _mock_llm: _Script,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_schema_json: str,
+    sample_full_content_json: str,
+    thread_config: RunnableConfig,
+) -> None:
+    _mock_code_read(monkeypatch, sample_schema_json, sample_full_content_json)
+    commit_code = MagicMock(invoke=MagicMock(return_value=_OK_COMMIT))
+    monkeypatch.setattr(workflow, "commit_code_file", commit_code)
+    _mock_llm.decisions = [_edit_code("text-red-500", "text-green-500")]
+
+    values = await _run(thread_config, {"messages": [HumanMessage("make the heading green")]})
+
+    assert values["next_action"] == "await_approval"
+    committed = commit_code.invoke.call_args.args[0]
+    assert committed["file_path"] == "src/app/page.tsx"
+    assert "text-green-500" in committed["new_content"]
+    assert "text-red-500" not in committed["new_content"]
+
+
+@pytest.mark.asyncio
+async def test_edit_code_with_unmatched_anchor_is_rejected(
+    _mock_llm: _Script,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_schema_json: str,
+    sample_full_content_json: str,
+    thread_config: RunnableConfig,
+) -> None:
+    _mock_code_read(monkeypatch, sample_schema_json, sample_full_content_json)
+    commit_code = MagicMock()
+    monkeypatch.setattr(workflow, "commit_code_file", commit_code)
+    # old_string that doesn't exist in the file -> hard reject, never commits.
+    _mock_llm.decisions = [_edit_code("text-blue-900", "text-green-500")]
+
+    values = await _run(thread_config, {"messages": [HumanMessage("make it green")]})
+
+    assert values["next_action"] == "answer"
+    assert "isn't valid" in values["messages"][-1].content
+    commit_code.invoke.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_edit_code_build_failure_is_not_deployed(
+    _mock_llm: _Script,
+    monkeypatch: pytest.MonkeyPatch,
+    sample_schema_json: str,
+    sample_full_content_json: str,
+    thread_config: RunnableConfig,
+) -> None:
+    from app.core.vercel import VercelDeployment
+
+    _mock_code_read(monkeypatch, sample_schema_json, sample_full_content_json)
+    monkeypatch.setattr(
+        workflow, "commit_code_file", MagicMock(invoke=MagicMock(return_value=_OK_COMMIT))
+    )
+    settings = workflow.get_settings()
+    monkeypatch.setattr(settings, "vercel_api_token", "tok")
+    monkeypatch.setattr(settings, "vercel_project_id", "prj")
+
+    async def failed_build(*_a: Any, **_k: Any) -> VercelDeployment:
+        return VercelDeployment(url="https://broken", state="ERROR", deployment_id="d1")
+
+    monkeypatch.setattr(workflow, "wait_for_build_result", failed_build)
+    _mock_llm.decisions = [_edit_code("text-red-500", "text-green-500")]
+
+    values = await _run(thread_config, {"messages": [HumanMessage("make the heading green")]})
+
+    assert values["next_action"] == "answer"
+    assert "broke the Vercel build" in values["messages"][-1].content

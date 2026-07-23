@@ -107,6 +107,13 @@ class AssetTarget(BaseModel):
     description: str = ""
 
 
+class CodeFile(BaseModel):
+    """An allowlisted source file the agent may edit in the code lane."""
+
+    path: str
+    description: str = ""
+
+
 class ContentSchema(BaseModel):
     """The full editable-surface registry (content-schema.json)."""
 
@@ -115,6 +122,7 @@ class ContentSchema(BaseModel):
     collections: list[Collection] = []
     stringArrays: list[StringArrayTarget] = []  # noqa: N815 - matches the JSON key
     assets: list[AssetTarget] = []
+    codeFiles: list[CodeFile] = []  # noqa: N815 - matches the JSON key
 
     def scalar(self, path: str) -> ScalarField | None:
         """Look up a scalar field by its path."""
@@ -131,6 +139,10 @@ class ContentSchema(BaseModel):
     def asset(self, field: str) -> AssetTarget | None:
         """Look up an asset target by the content field it's bound to."""
         return next((a for a in self.assets if a.field == field), None)
+
+    def code_file(self, path: str) -> CodeFile | None:
+        """Look up an allowlisted editable code file by its repo path."""
+        return next((c for c in self.codeFiles if c.path == path), None)
 
 
 def load_schema(schema_json: str) -> ContentSchema:

@@ -76,6 +76,7 @@ def sample_schema_json() -> str:
                     "extensions": [".pdf"],
                 }
             ],
+            "codeFiles": [{"path": "src/app/page.tsx", "description": "The page component."}],
         }
     )
 
