@@ -12,6 +12,7 @@ caches into state and this module only renders — which keeps it unit-testable.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from app.agents.content_editor import Collection, ContentSchema
@@ -113,8 +114,6 @@ def _dig(data: Any, key: str) -> Any:  # noqa: ANN401 - parsed JSON
 
 def _dig_path(data: Any, path: str) -> Any:  # noqa: ANN401 - parsed JSON
     """Best-effort navigation of a dotted/indexed scalar path for display only."""
-    import re
-
     node = data
     try:
         for name, index in re.findall(r"([^.\[\]]+)|\[(\d+)\]", path):

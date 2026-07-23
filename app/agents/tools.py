@@ -1,4 +1,10 @@
-"""GitHub-backed tools the LangGraph agent invokes to inspect and edit the portfolio repo."""
+"""GitHub-backed tools the LangGraph agent invokes to inspect and edit the portfolio repo.
+
+Every GitHub call goes through `_github_retry`, which retries only *transient*
+failures (5xx, rate limits, connection errors) — never permanent client errors
+like 404 or "PR already exists", which no amount of retrying would fix. Each
+tool degrades to a structured error string on failure rather than raising.
+"""
 
 from __future__ import annotations
 
@@ -6,31 +12,45 @@ import base64
 import contextlib
 import json
 
+import requests
 from github import Github, GithubException
 from github.Commit import Commit
 from github.ContentFile import ContentFile
 from github.Repository import Repository
 from langchain_core.tools import tool
 from loguru import logger
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from app.core.config import get_settings
 
 CONTENT_PATH = "src/content/site-content.json"
 SCHEMA_PATH = "src/content/content-schema.json"
 
+# Exceptions a tool should catch and turn into a graceful error string.
+_GITHUB_ERRORS = (GithubException, requests.exceptions.RequestException)
+_REQUEST_TIMEOUT_SECONDS = 15
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """Return True for retry-worthy failures: GitHub 5xx / rate-limit, or a connection error."""
+    if isinstance(exc, GithubException):
+        status = getattr(exc, "status", 0) or 0
+        return status >= 500 or status == 403  # server error, or (secondary) rate limit
+    return isinstance(exc, requests.exceptions.RequestException)
+
+
 _github_retry = retry(
     reraise=True,
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=1, max=8),
-    retry=retry_if_exception_type(GithubException),
+    retry=retry_if_exception(_is_transient),
 )
 
 
 def _get_repo() -> Repository:
     """Return a freshly authenticated handle to the configured portfolio repo."""
     settings = get_settings()
-    client = Github(settings.github_token, timeout=15)
+    client = Github(settings.github_token, timeout=_REQUEST_TIMEOUT_SECONDS)
     return client.get_repo(settings.repo_name)
 
 
@@ -68,14 +88,21 @@ def _ensure_fresh_branch(branch_name: str) -> None:
 def _commit_file(
     file_path: str, new_content: str | bytes, commit_message: str, branch_name: str
 ) -> str:
-    """Commit `new_content` for `file_path` to an existing branch. Returns the commit SHA."""
+    """Commit `new_content` for `file_path` to an existing branch. Returns the commit SHA.
+
+    Falls back to creating the file only when it genuinely doesn't exist (404);
+    any other GitHub error propagates so `_github_retry` can decide whether it's
+    transient rather than being silently mistaken for a missing file.
+    """
     repo = _get_repo()
     try:
         existing = _as_single_file(repo.get_contents(file_path, ref=branch_name), file_path)
         result = repo.update_file(
             file_path, commit_message, new_content, existing.sha, branch=branch_name
         )
-    except GithubException:
+    except GithubException as exc:
+        if (getattr(exc, "status", 0) or 0) != 404:
+            raise
         result = repo.create_file(file_path, commit_message, new_content, branch=branch_name)
     commit_sha: str = result["commit"].sha
     logger.info("Committed change", file_path=file_path, branch=branch_name, commit_sha=commit_sha)
@@ -95,15 +122,46 @@ def _commit_file_to_branch(
     return _commit_file(file_path, new_content, commit_message, branch_name)
 
 
+@_github_retry
+def _list_directory(directory: str) -> list[ContentFile]:
+    """Return the entries in a repo directory on main (retried on transient errors)."""
+    contents = _get_repo().get_contents(directory, ref="main")
+    return contents if isinstance(contents, list) else [contents]
+
+
+@_github_retry
+def _open_pull_request(branch_name: str, title: str, body: str) -> str:
+    """Create a PR from `branch_name` into main (retried on transient errors)."""
+    pr = _get_repo().create_pull(title=title, body=body, head=branch_name, base="main")
+    return f"PR #{pr.number} created: {pr.html_url}"
+
+
+@_github_retry
+def _merge_branch_pr(branch_name: str) -> str:
+    """Find and merge the open PR for `branch_name` (retried on transient errors)."""
+    repo = _get_repo()
+    pull = next(
+        (p for p in repo.get_pulls(state="open", base="main") if p.head.ref == branch_name), None
+    )
+    if pull is None:
+        return f"No open PR found for '{branch_name}'"
+    pull.merge()
+    return f"Merged PR #{pull.number} from {branch_name}"
+
+
+@_github_retry
+def _recent_commits(branch_name: str, count: int) -> list[Commit]:
+    """Return the latest `count` commits on `branch_name` (retried on transient errors)."""
+    return list(_get_repo().get_commits(sha=branch_name)[:count])
+
+
 @tool
 def list_repository_files(directory: str = "") -> str:
     """List files in a repository directory (default: repo root)."""
     try:
-        repo = _get_repo()
-        contents = repo.get_contents(directory, ref="main")
-        items = contents if isinstance(contents, list) else [contents]
+        items = _list_directory(directory)
         return "\n".join(f"{item.type}: {item.path}" for item in items)
-    except GithubException as exc:
+    except _GITHUB_ERRORS as exc:
         logger.error("Failed to list directory", directory=directory, error=str(exc))
         return f"Error listing directory '{directory}': {exc}"
 
@@ -113,7 +171,7 @@ def read_file_content(file_path: str) -> str:
     """Read a file's contents from the repo's main branch."""
     try:
         return _read_file(_get_repo(), file_path, ref="main")
-    except GithubException as exc:
+    except _GITHUB_ERRORS as exc:
         logger.error("Failed to read file", file_path=file_path, error=str(exc))
         return f"Error reading file '{file_path}': {exc}"
 
@@ -139,7 +197,7 @@ def commit_site_content(new_content: str, branch_name: str, commit_message: str)
                 "commit_sha": commit_sha,
             }
         )
-    except GithubException as exc:
+    except _GITHUB_ERRORS as exc:
         logger.error("Failed to commit content", branch=branch_name, error=str(exc))
         return json.dumps({"status": "error", "message": f"Error committing: {exc}"})
 
@@ -174,7 +232,7 @@ def upload_asset_and_point(
                 "commit_sha": commit_sha,
             }
         )
-    except (GithubException, ValueError) as exc:
+    except (*_GITHUB_ERRORS, ValueError) as exc:
         logger.error("Failed to upload asset", asset=asset_repo_path, error=str(exc))
         return json.dumps({"status": "error", "message": f"Error uploading asset: {exc}"})
 
@@ -187,7 +245,7 @@ def create_update_branch(
     try:
         _commit_file_to_branch(file_path, new_content, commit_message, branch_name)
         return f"Committed '{file_path}' to branch '{branch_name}'"
-    except GithubException as exc:
+    except _GITHUB_ERRORS as exc:
         logger.error("Failed to commit to branch", branch=branch_name, error=str(exc))
         return f"Error committing to branch: {exc}"
 
@@ -196,10 +254,8 @@ def create_update_branch(
 def create_pull_request(branch_name: str, title: str, body: str = "") -> str:
     """Create a pull request from `branch_name` into main."""
     try:
-        repo = _get_repo()
-        pr = repo.create_pull(title=title, body=body, head=branch_name, base="main")
-        return f"PR #{pr.number} created: {pr.html_url}"
-    except GithubException as exc:
+        return _open_pull_request(branch_name, title, body)
+    except _GITHUB_ERRORS as exc:
         if "already exists" in str(exc).lower():
             return f"PR already exists for '{branch_name}'"
         logger.error("Failed to create PR", branch=branch_name, error=str(exc))
@@ -210,16 +266,8 @@ def create_pull_request(branch_name: str, title: str, body: str = "") -> str:
 def merge_pull_request(branch_name: str) -> str:
     """Merge the open pull request from `branch_name` into main."""
     try:
-        repo = _get_repo()
-        pr = next(
-            (p for p in repo.get_pulls(state="open", base="main") if p.head.ref == branch_name),
-            None,
-        )
-        if pr is None:
-            return f"No open PR found for '{branch_name}'"
-        pr.merge()
-        return f"Merged PR #{pr.number} from {branch_name}"
-    except GithubException as exc:
+        return _merge_branch_pr(branch_name)
+    except _GITHUB_ERRORS as exc:
         logger.error("Failed to merge PR", branch=branch_name, error=str(exc))
         return f"Error merging PR: {exc}"
 
@@ -228,24 +276,11 @@ def merge_pull_request(branch_name: str) -> str:
 def get_recent_commits(branch_name: str = "main", count: int = 5) -> str:
     """Fetch the most recent commits from a branch."""
     try:
-        repo = _get_repo()
-        commits: list[Commit] = list(repo.get_commits(sha=branch_name)[:count])
+        commits = _recent_commits(branch_name, count)
         return "\n".join(
             f"{commit.sha[:7]} - {commit.commit.message} (by {commit.commit.author.name})"
             for commit in commits
         )
-    except GithubException as exc:
+    except _GITHUB_ERRORS as exc:
         logger.error("Failed to fetch commits", branch=branch_name, error=str(exc))
         return f"Error fetching commits: {exc}"
-
-
-AVAILABLE_TOOLS = [
-    read_file_content,
-    list_repository_files,
-    commit_site_content,
-    upload_asset_and_point,
-    create_update_branch,
-    create_pull_request,
-    merge_pull_request,
-    get_recent_commits,
-]

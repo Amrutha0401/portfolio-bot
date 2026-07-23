@@ -39,6 +39,7 @@ from app.agents.content_editor import (
     remove_item,
     set_json_path,
     set_scalar,
+    template_of,
 )
 from app.agents.context_builder import build_planner_context
 from app.agents.tools import (
@@ -194,6 +195,20 @@ def _clarify(
     missing: list[str],
     target: str,
 ) -> dict[str, Any]:
+    """Build the state update that pauses to ask the user, or gives up past the round cap.
+
+    Args:
+        state: Current graph state (read for the running clarify-round count).
+        plan: The edit being assembled.
+        question: The batched question to show the user.
+        item: Slots collected so far, carried across the pause.
+        missing: Names of the still-missing required slots.
+        target: The collection/field/asset the edit targets (for display).
+
+    Returns:
+        A state update routing to the clarify node, or a terminal answer if the
+        clarify-round cap has been exceeded.
+    """
     rounds = state.get("clarify_rounds", 0) + 1
     if rounds > _CLARIFY_ROUND_CAP:
         return _answer(
@@ -224,7 +239,7 @@ def prepare_edit_node(state: GitOpsState) -> dict[str, Any]:
     op = plan.operation
     try:
         if op in ("add_item", "edit_item"):
-            collection = schema.collection(_template(plan.collection_path))
+            collection = schema.collection(template_of(plan.collection_path or ""))
             if collection is None:
                 return _answer(f"'{plan.collection_path}' isn't a section I can edit.")
             if op == "add_item":
@@ -244,7 +259,7 @@ def prepare_edit_node(state: GitOpsState) -> dict[str, Any]:
                         state, plan, q, merged, ["fields to change"], plan.collection_path or ""
                     )
         elif op == "remove_item":
-            collection = schema.collection(_template(plan.collection_path))
+            collection = schema.collection(template_of(plan.collection_path or ""))
             if collection is None:
                 return _answer(f"'{plan.collection_path}' isn't a section I can edit.")
             if not plan.item_identifier:
@@ -278,12 +293,6 @@ def prepare_edit_node(state: GitOpsState) -> dict[str, Any]:
     return {"next_action": "do_edit", "pending_item": merged, "clarify_rounds": 0}
 
 
-def _template(path: str | None) -> str:
-    import re
-
-    return re.sub(r"\[[^\]]+\]", "[]", path or "")
-
-
 # ============================================================
 # clarify  (human pause #1)
 # ============================================================
@@ -312,6 +321,7 @@ def _asset_filename(asset_field: str, raw: bytes, ext: str) -> tuple[str, str]:
 
 
 def _summarize(plan: EditPlan, item: dict[str, str]) -> str:
+    """Render a one-line, human-readable description of the edit for the approval prompt."""
     op = plan.operation
     if op == "set":
         return f"Set {plan.target_field} to '{plan.value}'."

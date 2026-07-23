@@ -105,7 +105,8 @@ async def agent_chat(request: CommandRequest) -> CommandResponse:
     """Start a run from a natural-language command (with an optional attachment)."""
     config = _thread_config(request.thread_id)
     initial_messages: list[BaseMessage] = [HumanMessage(content=request.command)]
-    return await _drive(config, {"messages": initial_messages, "attachment": request.file_data})
+    attachment = request.file_data.model_dump() if request.file_data else None
+    return await _drive(config, {"messages": initial_messages, "attachment": attachment})
 
 
 @app.post("/agent/reply", response_model=CommandResponse, dependencies=[Depends(verify_admin)])

@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Any
+from pydantic import BaseModel, ConfigDict, Field
 
-from pydantic import BaseModel, Field
+
+class Attachment(BaseModel):
+    """An uploaded file from the widget (resume PDF or profile photo)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: str = Field(..., description="Original filename, e.g. 'resume.pdf'")
+    content: str = Field(..., description="Base64-encoded file bytes")
+    type: str = Field(default="", description="MIME type, e.g. 'application/pdf'")
 
 
 class CommandRequest(BaseModel):
@@ -19,9 +27,8 @@ class CommandRequest(BaseModel):
         default="default_thread",
         description="Conversation thread id; used to resume a paused approval",
     )
-    file_data: dict[str, Any] | None = Field(
-        default=None,
-        description="Optional attached file: {name, content (base64), type}",
+    file_data: Attachment | None = Field(
+        default=None, description="Optional attached file (resume PDF or profile photo)"
     )
 
 

@@ -155,8 +155,15 @@ def _join_template(parts: list[str]) -> str:
     return out
 
 
-def _template_of(path: str) -> str:
-    """Collapse a concrete path's selectors to '[]' so it can match a schema collection path."""
+def template_of(path: str) -> str:
+    """Collapse a concrete path's selectors to '[]' so it can match a schema collection path.
+
+    Args:
+        path: A concrete path such as 'skillCategories[Programming].skills'.
+
+    Returns:
+        The template form, e.g. 'skillCategories[].skills'.
+    """
     return re.sub(r"\[[^\]]+\]", "[]", path)
 
 
@@ -306,7 +313,7 @@ def add_item(
     content_json: str, schema: ContentSchema, collection_path: str, partial_item: dict[str, Any]
 ) -> str:
     """Validate and append a new item to a collection."""
-    collection = schema.collection(_template_of(collection_path))
+    collection = schema.collection(template_of(collection_path))
     if collection is None:
         raise ValueError(f"'{collection_path}' is not a registered collection")
     item = build_item(collection, partial_item)
@@ -329,7 +336,7 @@ def edit_item(
     partial_item: dict[str, Any],
 ) -> str:
     """Merge provided fields into an existing item, located by its identifier."""
-    collection = schema.collection(_template_of(collection_path))
+    collection = schema.collection(template_of(collection_path))
     if collection is None:
         raise ValueError(f"'{collection_path}' is not a registered collection")
     known = {f.name for f in collection.fields}
@@ -361,7 +368,7 @@ def remove_item(
     content_json: str, schema: ContentSchema, collection_path: str, identifier: str
 ) -> str:
     """Remove an item from a collection, located by its identifier."""
-    collection = schema.collection(_template_of(collection_path))
+    collection = schema.collection(template_of(collection_path))
     if collection is None:
         raise ValueError(f"'{collection_path}' is not a registered collection")
     data = json.loads(content_json)
@@ -375,7 +382,7 @@ def remove_item(
 
 def append_string(content_json: str, schema: ContentSchema, array_path: str, value: str) -> str:
     """Append a plain string to a registered string array."""
-    if schema.string_array(_template_of(array_path)) is None:
+    if schema.string_array(template_of(array_path)) is None:
         raise ValueError(f"'{array_path}' is not a registered string array")
     if not value.strip():
         raise ValueError("Cannot append an empty value")
